@@ -6,6 +6,22 @@ namespace SCPSL.ModLaunch.Tests;
 public sealed class CacheMaintenanceTests
 {
     [Fact]
+    public void CompletionOnlyRemovesScratchForTheRestoredSession()
+    {
+        using var game = new TestGame();
+        var session = new SessionJournal { SchemaVersion = 5, Id = Guid.NewGuid().ToString("N") };
+        string scratch = ".modlaunch/" + CacheLayout.SessionFolder(session.Id);
+        game.Write(scratch + "/payload.tmp", [1]);
+        string other = ".modlaunch/" + CacheLayout.SessionFolder(Guid.NewGuid().ToString("N")) + "/payload.tmp";
+        game.Write(other, [2]);
+        game.Write(".modlaunch/tools/ModPatch/local.txt", [3]);
+        CacheMaintenance.CleanCompletedSession(game.Root, session);
+        Assert.False(Directory.Exists(Path.Combine(game.Root, scratch)));
+        Assert.True(File.Exists(Path.Combine(game.Root, other)));
+        Assert.True(File.Exists(Path.Combine(game.Root, ".modlaunch/tools/ModPatch/local.txt")));
+    }
+
+    [Fact]
     public void UnfinishedJournalForbidsAllCacheCleanupAndNeutralization()
     {
         using var game = new TestGame();

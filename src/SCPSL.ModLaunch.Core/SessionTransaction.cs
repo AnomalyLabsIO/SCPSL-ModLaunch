@@ -1,7 +1,5 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
-using System.Text;
-using System.Text.RegularExpressions;
 
 namespace SCPSL.ModLaunch.Core;
 
@@ -48,8 +46,6 @@ public sealed class SessionTransaction(string gameDirectory, Action<string>? log
     private string Cache => FileOps.SafePath(root, ".modlaunch");
     private string JournalPath => FileOps.SafePath(Cache, "session.json");
     private static readonly string[] ProtectedDirectories = ["Mods", "Plugins", "UserData", "UserLibs", "MelonLoader", ".modlaunch"];
-    private static readonly Regex DirectStorageSetting = new(
-        @"^((?:\A\xEF\xBB\xBF)?[ \t]*enable-directstorage[ \t]*=[ \t]*)[^ \t\r\n#;]*", RegexOptions.Multiline);
 
     public SessionJournal? LoadPending()
     {
@@ -149,10 +145,8 @@ public sealed class SessionTransaction(string gameDirectory, Action<string>? log
         if (!File.Exists(path)) return null;
         byte[] original = File.ReadAllBytes(path);
         // Treat the ASCII setting as bytes to preserve the BOM, line endings, and unrelated text.
-        string contents = Encoding.Latin1.GetString(original);
-        string edited = DirectStorageSetting.Replace(contents, "${1}False");
-        if (edited == contents) return null;
-        byte[] replacement = Encoding.Latin1.GetBytes(edited);
+        byte[] replacement = GameFileContract.DisableDirectStorage(original);
+        if (replacement.AsSpan().SequenceEqual(original)) return null;
         string source = $"{CacheLayout.SessionFolder(journal.Id)}/boot.config.modded";
         FileOps.WriteBytes(FileOps.SafePath(Cache, source), replacement);
         return new JournalEntry

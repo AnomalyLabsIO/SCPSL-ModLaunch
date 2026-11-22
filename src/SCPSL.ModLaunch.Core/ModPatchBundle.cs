@@ -11,6 +11,7 @@ public sealed class ModPatchBundle
     public const string Executable = "SCPSL ModPatch.exe";
     public const string Manifest = "patchinfo.json";
     public const string BundleVersionCapability = "bundle-version-correction";
+    public const string TypeTreeEmbeddingCapability = "unity-type-tree-embedding";
     public int SchemaVersion { get; set; }
     public string SourceRepository { get; set; } = "";
     public string SourceRevision { get; set; } = "";
@@ -23,7 +24,7 @@ public sealed class ModPatchBundle
     public List<string> Capabilities { get; set; } = [];
     public List<PreparedFile> Files { get; set; } = [];
 
-    public static ModPatchBundle Read(string directory)
+    public static ModPatchBundle Read(string directory, bool verifyPackage = true)
     {
         var bundle = FileOps.ReadJson<ModPatchBundle>(FileOps.SafePath(directory, "bundle.json"));
         if (bundle.SchemaVersion != 2 || bundle.SourceRepository != Repository ||
@@ -33,11 +34,13 @@ public sealed class ModPatchBundle
             bundle.Capabilities is null || !bundle.Capabilities.Contains(BundleVersionCapability, StringComparer.Ordinal))
             throw new InvalidDataException("The ModPatch .NET 6 bundle has an unsupported identity.");
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (bundle.Files is null) throw new InvalidDataException("The ModPatch bundle has no inventory.");
         foreach (var file in bundle.Files)
             if (!paths.Add(file.RelativePath) || !IsHash(file.Sha256, 64) ||
-                !File.Exists(FileOps.SafePath(directory, file.RelativePath)) ||
-                !FileOps.Hash(FileOps.SafePath(directory, file.RelativePath)).Equals(file.Sha256, StringComparison.OrdinalIgnoreCase))
+                (verifyPackage && (!File.Exists(FileOps.SafePath(directory, file.RelativePath)) ||
+                !FileOps.Hash(FileOps.SafePath(directory, file.RelativePath)).Equals(file.Sha256, StringComparison.OrdinalIgnoreCase))))
                 throw new InvalidDataException($"The ModPatch .NET 6 bundle is incomplete or changed: {file.RelativePath}.");
+        foreach (string path in paths) _ = FileOps.SafePath(directory, path);
         if (!paths.Contains(Executable) || !paths.Contains(Manifest))
             throw new InvalidDataException("The ModPatch executable or pattern manifest is missing from the bundle.");
         return bundle;
@@ -98,5 +101,5 @@ public sealed class ModPatchBundle
         return hasPatterns;
     }
 
-    private static bool IsHash(string value, int length) => value.Length == length && value.All(Uri.IsHexDigit);
+    private static bool IsHash(string? value, int length) => value?.Length == length && value.All(Uri.IsHexDigit);
 }

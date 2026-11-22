@@ -11,6 +11,7 @@ public sealed class RuntimeOwnership
     public List<string> OwnedPaths { get; set; } = [];
     public string Fingerprint { get; set; } = "";
     public List<PreparedFile> Files { get; set; } = [];
+    public List<string>? InstalledPaths { get; set; }
 }
 
 public static class RuntimeInstallation
@@ -18,14 +19,30 @@ public static class RuntimeInstallation
     public const string GeneratorConfig = "MelonLoader/Dependencies/Il2CppAssemblyGenerator/Config.cfg";
     private static readonly string[] ProxyNames = ["version.dll", "winhttp.dll", "winmm.dll", "dinput8.dll", "dsound.dll", "dxgi.dll", "d3d11.dll", "opengl32.dll", "xinput1_3.dll", "xinput9_1_0.dll", "doorstop_config.ini"];
 
-    public static void Preflight(string root, bool skipMelonLoader = false)
+    public static void Preflight(string root, bool skipMelonLoader = false, bool allowBoundVersionProxy = false)
     {
         foreach (string proxy in ProxyNames)
+        {
+            if (allowBoundVersionProxy && proxy == "version.dll") continue;
             if (File.Exists(FileOps.SafePath(root, proxy))) throw new InvalidDataException($"An existing loader/hook conflicts with SCPSL-ModLaunch: {proxy}. Begin with a clean Steam installation.");
+        }
         if (Directory.Exists(FileOps.SafePath(root, "BepInEx"))) throw new InvalidDataException("An existing BepInEx installation conflicts with SCPSL-ModLaunch.");
         string marker = FileOps.SafePath(root, ".modlaunch/runtime-owner.json");
         if (!skipMelonLoader && Directory.Exists(FileOps.SafePath(root, "MelonLoader")) && !File.Exists(marker))
             throw new InvalidDataException("An existing MelonLoader installation is not owned by SCPSL-ModLaunch. Remove its runtime before using this tool; preserve your user folders.");
+    }
+
+    internal static bool ValidatePersistentRuntime(string root, string fingerprint)
+    {
+        var owner = ReadOwnership(root);
+        var installed = owner.InstalledPaths?.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (installed == null) return false;
+        var files = owner.Files.Where(file => installed.Contains(file.RelativePath)).ToArray();
+        string startupGenerator = RuntimePath(root, MelonGeneratorStartup.RelativePath);
+        return files.Length == installed.Count &&
+            files.Any(file => file.RelativePath.StartsWith("MelonLoader/Il2CppAssemblies/", StringComparison.Ordinal)) &&
+            File.Exists(startupGenerator) && FileOps.HashEquals(FileOps.Hash(startupGenerator), MelonGeneratorStartup.StockHash) &&
+            ValidateInstalled(root, files, fingerprint);
     }
 
     public static void InstallPersistentFiles(string root, PreparedSession prepared, Action<string>? log = null, FileVerificationCache? verification = null)
@@ -101,6 +118,7 @@ public static class RuntimeInstallation
             ownership.Files.RemoveAll(x => x.RelativePath.Equals(stale, StringComparison.OrdinalIgnoreCase));
         }
         ownership.Fingerprint = fingerprint;
+        ownership.InstalledPaths = incoming.Keys.OrderBy(x => x, StringComparer.Ordinal).ToList();
         FileOps.WriteJson(marker, ownership);
         foreach (string folder in new[] { "Mods", "Plugins", "UserData", "UserLibs" }) Directory.CreateDirectory(FileOps.SafePath(root, folder));
     }

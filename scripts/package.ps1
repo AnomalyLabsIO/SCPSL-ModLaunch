@@ -23,6 +23,11 @@ $nativeProvenanceDirectory = Join-Path $projectRoot 'vendor/native-bootstrap-pr1
 $nativeProvenancePath = Join-Path $nativeProvenanceDirectory 'provenance.json'
 $nativeExpectedHash = '18B6DA09BB8976F0036AEAE428F21D95E2C222420A17C8B985AF4B6D59551BF0'
 $nativeExpectedLength = 11058688
+$melonArchivePath = Join-Path $projectRoot 'vendor/MelonLoader/MelonLoader-0.7.3.x64.zip'
+$melonExpectedHash = '5B2B2F3D1CD42B59EC886C5BDC2663EDAE87A0097A4F4A8F58C0965A99DDA416'
+if ((Get-FileHash -LiteralPath $melonArchivePath -Algorithm SHA256).Hash -ne $melonExpectedHash) {
+    throw 'The embedded MelonLoader archive must match the pinned 0.7.3 Windows x64 distribution.'
+}
 if (-not $NativeBootstrapPath) {
     $NativeBootstrapPath = Join-Path $nativeProvenanceDirectory 'version.dll'
 }
@@ -87,9 +92,20 @@ try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $modPatchVendor = Join-Path $projectRoot 'vendor/ModPatch'
     $modPatchPackage = Get-ModPatchPackage -Directory $modPatchVendor
+    if ('clean_launchers/6000.4.11f1/SCPSL.exe' -cnotin $modPatchPackage.Identity.files.relativePath) {
+        throw 'The ModPatch package must contain the verified Unity 6000.4.11f1 clean launcher.'
+    }
     $modPatchArchive = $modPatchPackage.ArchivePath
-    $modPatchStage = Join-Path $adapterStage 'ModPatch'
-    [IO.Compression.ZipFile]::ExtractToDirectory($modPatchArchive,$modPatchStage)
+    $modPatchStage = Join-Path $stageRoot 'ModPatch'
+    [IO.Compression.ZipFile]::ExtractToDirectory($modPatchArchive, $modPatchStage)
+    $melonSchemaPath = Join-Path $stageRoot 'MelonLoader-0.7.3.unity-6000.4.11f1.dll'
+    $schemaArgs = @{
+        StockArchive = $melonArchivePath
+        PlayerSettingsSchema = Join-Path $modPatchStage 'unity_schemas/6000.4.11f1.json'
+        WorkDirectory = Join-Path $stageRoot 'melon-schema'
+        OutputPath = $melonSchemaPath
+    }
+    & (Join-Path $PSScriptRoot 'write-melonloader-schema.ps1') @schemaArgs
     $uniqueBundle = Join-Path $stageRoot 'adapter-bundled.zip'
     [IO.Compression.ZipFile]::CreateFromDirectory($adapterStage, $uniqueBundle, [IO.Compression.CompressionLevel]::Optimal, $false)
     Copy-Item -LiteralPath $uniqueBundle -Destination $bundlePath -Force
@@ -119,7 +135,9 @@ try {
         if ($nativeArchivedHash -ne $nativeExpectedHash) { throw 'The native resource ZIP changed the qualified DLL bytes.' }
     } finally { $nativeCheck.Dispose() }
     Copy-Item -LiteralPath $nativeBundlePath -Destination (Join-Path $artifactRoot 'native-bootstrap-pr13.zip') -Force
-    Invoke-DotNet (@('publish', 'src/SCPSL.ModLaunch/SCPSL.ModLaunch.csproj', '-o', $launcherStage, "-p:AdapterBundlePath=$bundlePath", "-p:NativeBootstrapBundlePath=$nativeBundlePath") + $publishOptions)
+    Invoke-DotNet (@('publish', 'src/SCPSL.ModLaunch/SCPSL.ModLaunch.csproj', '-o', $launcherStage, "-p:AdapterBundlePath=$bundlePath",
+        "-p:NativeBootstrapBundlePath=$nativeBundlePath", "-p:ModPatchBundlePath=$modPatchArchive", "-p:MelonLoaderBundlePath=$melonArchivePath",
+        "-p:MelonLoaderSchemaPath=$melonSchemaPath") + $publishOptions)
     $launcherExe = Join-Path $launcherStage 'SCPSL-ModLaunch.exe'
     if (-not (Test-Path -LiteralPath $launcherExe)) { throw 'The launcher publish did not produce SCPSL-ModLaunch.exe.' }
     if ($ReleaseVersion) {

@@ -13,12 +13,19 @@ public static class BundledAdapterInstallation
     private const long ExpandedLimit = 128L * 1024 * 1024;
 
     public static string Install(string cache, Stream archive, Action<string>? checkpoint = null, FileVerificationCache? verification = null)
+        => InstallCore(cache, archive, "patching-tools/bundled", checkpoint, verification);
+
+    internal static string InstallPersistent(string cache, Stream archive) =>
+        InstallCore(cache, archive, "companion/bundled", null, null);
+
+    private static string InstallCore(string cache, Stream archive, string location,
+        Action<string>? checkpoint, FileVerificationCache? verification)
     {
         cache = Path.GetFullPath(cache);
         if (File.Exists(FileOps.SafePath(cache, "session.json")))
             throw new InvalidOperationException("The bundled adapter cannot change while a recovery journal exists.");
-        string target = FileOps.SafePath(cache, "patching-tools/bundled");
-        string previous = FileOps.SafePath(cache, "patching-tools/bundled.invalid-previous");
+        string target = FileOps.SafePath(cache, location);
+        string previous = FileOps.SafePath(cache, location + ".invalid-previous");
         if (File.Exists(target) || File.Exists(previous)) throw new InvalidDataException("A file occupies a bundled-adapter directory path.");
         // Both directory moves are atomic on the game volume. If termination occurred between
         // them, first reinstate the retained complete installation before considering an update.
@@ -61,7 +68,7 @@ public static class BundledAdapterInstallation
         _ = FilesBelow(target);
         _ = FilesBelow(previous);
         if (Directory.Exists(previous))
-            Directory.Move(previous, FileOps.SafePath(cache, "patching-tools/bundled.invalid-" + Guid.NewGuid().ToString("N")));
+            Directory.Move(previous, FileOps.SafePath(cache, location + ".invalid-" + Guid.NewGuid().ToString("N")));
         if (Directory.Exists(target)) Directory.Move(target, previous);
         checkpoint?.Invoke("bundle-retired");
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);

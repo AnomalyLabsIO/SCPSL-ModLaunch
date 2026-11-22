@@ -7,6 +7,9 @@ namespace SCPSL.ModLaunch.ModPatch.Headless;
 /// <summary>Checks generated metadata without loading or executing game assemblies.</summary>
 internal static class GeneratedAssemblyValidation
 {
+    internal const string DuplicateTypeMessage = "contains a duplicate type:";
+    internal const string InvalidNestingMessage = "has invalid nesting for type";
+
     internal static int ValidateDirectory(string directory)
     {
         string[] assemblies = Directory.GetFiles(directory, "*.dll", SearchOption.TopDirectoryOnly);
@@ -31,12 +34,12 @@ internal static class GeneratedAssemblyValidation
                 // The CLR scopes nested names by their declaring type, not by their namespace field.
                 string ns = parent.IsNil ? metadata.GetString(type.Namespace) : "";
                 if (!identities.Add((parent, ns, name)))
-                    throw new InvalidDataException($"Generated assembly {Path.GetFileName(path)} contains a duplicate type: {ns}.{name}.");
+                    throw new InvalidDataException($"Generated assembly {Path.GetFileName(path)} {DuplicateTypeMessage} {ns}.{name}.");
 
                 var visibility = type.Attributes & TypeAttributes.VisibilityMask;
                 bool nestedVisibility = visibility is not TypeAttributes.Public and not TypeAttributes.NotPublic;
                 if (nestedVisibility == parent.IsNil)
-                    throw new InvalidDataException($"Generated assembly {Path.GetFileName(path)} has invalid nesting for type {name}.");
+                    throw new InvalidDataException($"Generated assembly {Path.GetFileName(path)} {InvalidNestingMessage} {name}.");
             }
         }
         catch (BadImageFormatException ex)

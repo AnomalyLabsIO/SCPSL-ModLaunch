@@ -16,11 +16,18 @@ public static class GameFileContract
     public const string BundleVersionPath = "SCPSL_Data/globalgamemanagers";
     public const string BundleVersionPatchName = "PlayerSettings.bundleVersion";
     public const string BootConfigPath = "SCPSL_Data/boot.config";
+    private static readonly System.Text.RegularExpressions.Regex DirectStorageSetting = new(
+        @"(?m)^((?:\A\xEF\xBB\xBF)?[ \t]*enable-directstorage[ \t]*=[ \t]*)[^ \t\r\n#;]*");
+
+    internal static byte[] DisableDirectStorage(byte[] original) => System.Text.Encoding.Latin1.GetBytes(
+        DirectStorageSetting.Replace(System.Text.Encoding.Latin1.GetString(original), "${1}False"));
 }
 
 /// <summary>Verified ModPatch output identity; ModLaunch does not parse or edit Unity settings.</summary>
 public sealed record BundleVersionCorrection(string Before, string After, string Status, string Sha256)
 {
+
+
     public bool Matches(string gameVersion, string sha256) =>
         Version.TryParse(Before, out var before) && before.Major >= 10 && before.Build >= 0 && before.Revision < 0 &&
         Version.TryParse(gameVersion, out var after) && after.Major >= 10 && after.Build >= 0 && after.Revision < 0 &&
@@ -36,6 +43,7 @@ public sealed class PatchResult
     public string GameVersion { get; set; } = "";
     public string UnityVersion { get; set; } = "";
     public string PatchRevision { get; set; } = "";
+    public int MetadataVersion { get; set; }
     public List<PatchAttempt> Patches { get; set; } = [];
     public List<PreparedFile> Files { get; set; } = [];
     public BundleVersionCorrection? BundleVersion { get; set; }
@@ -72,4 +80,16 @@ public sealed class ModLaunchSettings
 {
     public string MelonLoaderVersion { get; set; } = "0.7.3";
     public string AdapterRepository { get; set; } = "AnomalyLabsIO/SCPSL-ModLaunch";
+    public bool CheckForUpdates { get; set; } = true;
+
+    [System.Text.Json.Serialization.JsonExtensionData]
+    public Dictionary<string, JsonElement>? OtherSettings { get; set; }
+
+    public static ModLaunchSettings Load(string root)
+    {
+        string path = FileOps.SafePath(root, ".modlaunch/settings.json");
+        return File.Exists(path) ? FileOps.ReadJson<ModLaunchSettings>(path) : new ModLaunchSettings();
+    }
+
+    public void Save(string root) => FileOps.WriteJson(FileOps.SafePath(root, ".modlaunch/settings.json"), this);
 }

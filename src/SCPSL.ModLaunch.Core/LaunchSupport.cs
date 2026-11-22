@@ -5,9 +5,8 @@ using Tomlet.Models;
 
 namespace SCPSL.ModLaunch.Core;
 
-public sealed record LaunchArguments(bool RecoverOnly, string[] GameArguments,
-    bool NoRestore = false, bool NoMelonLoader = false, bool NoStart = false,
-    bool Repair = false, bool Launch = false);
+public sealed record LaunchArguments(string[] GameArguments, bool ManualBackup = false,
+    bool Patch = false, bool ManualRestore = false, bool? CheckForUpdates = null);
 
 public enum LauncherMode { Gui, Cli }
 
@@ -17,7 +16,6 @@ public static class LauncherEntryPoint
     {
         ArgumentNullException.ThrowIfNull(args);
         if (args.Length == 0) return LauncherMode.Gui;
-        // A literal game argument after -- must not select the launcher's interface.
         bool gui = args.TakeWhile(argument => argument != "--").Contains("--modlaunch-gui", StringComparer.Ordinal);
         if (!gui) return LauncherMode.Cli;
         if (args.Length != 1)
@@ -26,25 +24,17 @@ public static class LauncherEntryPoint
     }
 }
 
-public enum GuiLaunchAction { Launch, Prepare, Repair, Restore }
+public enum GuiLaunchAction { Launch, Patch, Restore }
 
 public static class GuiLaunchActions
 {
-    /// <summary>Runs the selected action through the CLI after the GUI releases its directory lock.</summary>
-    public static string[] ArgumentsFor(GuiLaunchAction action, bool restoreVanillaOnExit = true)
+    public static string[] ArgumentsFor(GuiLaunchAction action) => action switch
     {
-        string[] arguments = action switch
-        {
-            GuiLaunchAction.Launch => ["--modlaunch-cli", "--modlaunch-launch"],
-            // --launch continues after restoring an earlier session; --no-start stops before game launch.
-            GuiLaunchAction.Prepare => ["--modlaunch-cli", "--modlaunch-launch", "--modlaunch-no-start"],
-            GuiLaunchAction.Repair => ["--modlaunch-cli", "--modlaunch-launch", "--modlaunch-repair", "--modlaunch-no-start"],
-            GuiLaunchAction.Restore => ["--modlaunch-cli", "--modlaunch-recover-only"],
-            _ => throw new ArgumentOutOfRangeException(nameof(action), action, "Unknown launcher action.")
-        };
-        return !restoreVanillaOnExit && action != GuiLaunchAction.Restore
-            ? [.. arguments, "--modlaunch-no-restore"] : arguments;
-    }
+        GuiLaunchAction.Launch => ["--modlaunch-cli"],
+        GuiLaunchAction.Patch => ["--modlaunch-backup", "--modlaunch-patch"],
+        GuiLaunchAction.Restore => ["--modlaunch-restore"],
+        _ => throw new ArgumentOutOfRangeException(nameof(action), action, "Unknown launcher action.")
+    };
 }
 
 public static class GameArguments
@@ -53,32 +43,40 @@ public static class GameArguments
     {
         _ = LauncherEntryPoint.ResolveMode(args);
         var forwarded = new List<string>();
-        bool recover = false, noRestore = false, noMelonLoader = false, noStart = false, repair = false, launch = false;
         bool launcherModeOptions = true;
+        bool backup = false, patch = false, restore = false;
+        bool? checkForUpdates = null;
         foreach (string arg in args)
         {
-            if (arg == "--")
+            if (arg == "--") launcherModeOptions = false;
+            if (!launcherModeOptions)
             {
-                launcherModeOptions = false;
                 forwarded.Add(arg);
                 continue;
             }
             switch (arg)
             {
-                case "--modlaunch-cli" when launcherModeOptions: break;
-                case "--modlaunch-gui" when launcherModeOptions: break;
-                case "--modlaunch-repair" when launcherModeOptions: repair = true; break;
-                case "--modlaunch-launch" when launcherModeOptions: launch = true; break;
-                case "--modlaunch-recover-only": recover = true; break;
-                case "--modlaunch-no-restore": noRestore = true; break;
-                case "--modlaunch-no-melonloader": noMelonLoader = true; break;
-                case "--modlaunch-no-start": noStart = true; break;
+                case "--modlaunch-cli" or "--modlaunch-gui": break;
+                case "--modlaunch-backup": backup = true; break;
+                case "--modlaunch-patch": patch = true; break;
+                case "--modlaunch-restore": restore = true; break;
+                case "--modlaunch-check-updates" or "--modlaunch-no-check-updates":
+                    bool enabled = arg == "--modlaunch-check-updates";
+                    if (checkForUpdates.HasValue && checkForUpdates != enabled)
+                        throw new ArgumentException("Conflicting update options.");
+                    checkForUpdates = enabled;
+                    break;
+                case "--modlaunch-repair" or "--modlaunch-launch" or "--modlaunch-recover-only" or
+                    "--modlaunch-no-restore" or "--modlaunch-no-melonloader" or "--modlaunch-no-start":
+                    throw new ArgumentException($"{arg} belongs to the retired staged launcher. Use --modlaunch-cli to launch, --modlaunch-backup --modlaunch-patch to patch, or --modlaunch-restore to restore. Recover any legacy session with the previous launcher.");
                 default: forwarded.Add(arg); break;
             }
         }
-        if (recover && (noRestore || noMelonLoader || noStart || repair || launch || forwarded.Count != 0))
-            throw new ArgumentException("--modlaunch-recover-only cannot be combined with other launcher options or game arguments.");
-        return new LaunchArguments(recover, forwarded.ToArray(), noRestore, noMelonLoader, noStart, repair, launch);
+        if (restore && (backup || patch || checkForUpdates.HasValue || forwarded.Count != 0))
+            throw new ArgumentException("--modlaunch-restore is a standalone action.");
+        if ((backup || patch) && forwarded.Count != 0)
+            throw new ArgumentException("Backup and Patch do not accept game arguments.");
+        return new LaunchArguments(forwarded.ToArray(), backup, patch, restore, checkForUpdates);
     }
 
     public static ProcessStartInfo StartInfo(string gameDirectory, string dotnetRoot, IEnumerable<string> args)
@@ -114,13 +112,18 @@ public static class LoaderConfig
         FileOps.RejectLink(path);
         TomlDocument document = File.Exists(path) ? TomlParser.ParseFile(path) : new TomlParser().Parse("");
         Set(document, "console", "hide_console", TomlBoolean.False);
+        // ModLaunch provisions the required packages before process start. The stock
+        // generator should use them without a separate metadata lookup at startup.
+        Set(document, "unityengine", "force_offline_generation", TomlBoolean.True);
         // MelonLoader 0.7.3 expands a DLL override back to the runtime root, then loads
         // the first hostfxr it finds. Limit that scan to the selected .NET 6 version
         // so older side-by-side hosts cannot trigger a runtime install/download.
         string hostFxrDirectory = Path.GetDirectoryName(runtime.HostFxrPath)
             ?? throw new InvalidDataException("The selected hostfxr has no parent directory.");
         Set(document, "loader", "hostfxr_path_override", new TomlString(hostFxrDirectory));
-        FileOps.WriteBytes(path, Encoding.UTF8.GetBytes(document.SerializedValue));
+        byte[] updated = Encoding.UTF8.GetBytes(document.SerializedValue);
+        if (!File.Exists(path) || !updated.AsSpan().SequenceEqual(File.ReadAllBytes(path)))
+            FileOps.WriteBytes(path, updated);
     }
 
     private static void Set(TomlDocument document, string section, string key, TomlValue value)

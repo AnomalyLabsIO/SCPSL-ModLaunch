@@ -17,293 +17,163 @@ internal static class Program
         try
         {
             NativeSystemLibraries.Initialize();
-            if (LauncherEntryPoint.ResolveMode(args) == LauncherMode.Gui)
-                return RunGui();
-            NativeConsole.Initialize();
-            return RunCliAsync(args).GetAwaiter().GetResult();
+            if (LauncherEntryPoint.ResolveMode(args) == LauncherMode.Gui) return RunGui();
+            bool interactiveConsole = NativeConsole.Initialize();
+            return RunCliAsync(args, interactiveConsole).GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
-            Dialog("SCPSL ModLaunch", ex.Message, true);
+            Dialog("SCPSL-ModLaunch", ex.Message);
             return 1;
         }
     }
 
     private static int RunGui()
     {
-        string executable = Environment.ProcessPath ?? throw new IOException("Cannot locate SCPSL-ModLaunch.exe.");
+        string executable = ExecutablePath();
         string root = LauncherInstallation.ResolveGameDirectory(executable);
         GuiLaunchAction? action;
-        bool restoreVanillaOnExit;
+        bool checkForUpdates;
         using (var directoryLock = new DirectoryLock(root))
         {
             ApplicationConfiguration.Initialize();
             using var window = new LauncherWindow(root);
             Application.Run(window);
             action = window.SelectedAction;
-            restoreVanillaOnExit = window.RestoreVanillaOnExit;
+            checkForUpdates = window.CheckForUpdates;
         }
         if (action is null) return 0;
         var start = new ProcessStartInfo(executable) { WorkingDirectory = root, UseShellExecute = false };
-        foreach (string argument in GuiLaunchActions.ArgumentsFor(action.Value, restoreVanillaOnExit)) start.ArgumentList.Add(argument);
+        foreach (string argument in GuiLaunchActions.ArgumentsFor(action.Value)) start.ArgumentList.Add(argument);
+        if (action != GuiLaunchAction.Restore)
+            start.ArgumentList.Add(checkForUpdates ? "--modlaunch-check-updates" : "--modlaunch-no-check-updates");
+        start.Environment["MODLAUNCH_GUI_ACTION"] = "1";
         using var process = Process.Start(start) ?? throw new IOException("Could not start the selected launcher action.");
         return 0;
     }
 
-    private static async Task<int> RunCliAsync(string[] args)
+    private static async Task<int> RunCliAsync(string[] args, bool interactiveConsole)
     {
-        SessionTransaction? transaction = null;
-        SessionJournal? journal = null;
-        StreamWriter? writer = null;
-        DirectoryLock? directoryLock = null;
-        LauncherUpdater? updater = null;
-        Task? updateCheck = null;
-        FileVerificationCache? verification = null;
-        var startup = Stopwatch.StartNew();
         using var cancellation = new CancellationTokenSource();
+        bool fromGui = Environment.GetEnvironmentVariable("MODLAUNCH_GUI_ACTION") == "1" && Environment.UserInteractive &&
+            !Console.IsInputRedirected && !Console.IsOutputRedirected &&
+            Environment.GetEnvironmentVariable("MODLAUNCH_NO_DIALOG") != "1";
         bool gameStarted = false;
-        bool restoreAfterGame = true;
-        bool finishingInstallation = false;
         ConsoleCancelEventHandler cancelHandler = (_, e) =>
         {
             e.Cancel = true;
-            if (gameStarted) Log(restoreAfterGame ? "Close SCP:SL to finish the session and restore its files." : "Close SCP:SL to finish the session; modded files will remain active.");
+            if (gameStarted) Log("Close SCP:SL to finish. The modded installation will remain active.");
             else cancellation.Cancel();
         };
         Console.CancelKeyPress += cancelHandler;
         try
         {
-            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Run the Windows executable directly or through Steam Proton.");
-            string processPath = Environment.ProcessPath ?? throw new IOException("Cannot locate SCPSL-ModLaunch.exe.");
-            // Both the initial drop-in EXE and its permanent private location identify the same game.
-            string root = LauncherInstallation.ResolveGameDirectory(processPath, requireGameFiles: false);
-            directoryLock = new DirectoryLock(root);
+            LaunchArguments arguments = GameArguments.Parse(args);
+            string executable = ExecutablePath();
+            string root = LauncherInstallation.ResolveGameDirectory(executable, requireGameFiles: false);
+            var backup = new GameFileBackup(root);
+            backup.EnsureIdle();
+            _ = LauncherInstallation.ResolveGameDirectory(executable);
+            using var directoryLock = new DirectoryLock(root);
+            backup.EnsureIdle();
             string cache = FileOps.SafePath(root, ".modlaunch");
             string logPath = FileOps.SafePath(cache, $"logs/{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Environment.ProcessId}.log");
             Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
-            writer = new StreamWriter(logPath) { AutoFlush = true };
+            using var writer = new StreamWriter(logPath) { AutoFlush = true };
             lock (LogGate) logFile = writer;
-            Version launcherVersion = Assembly.GetExecutingAssembly().GetName().Version!;
-            Log($"SCPSL-ModLaunch {launcherVersion.ToString(launcherVersion.Revision > 0 ? 4 : 3)} — reversible modded session");
-            try { updater = new LauncherUpdater(root, processPath, launcherVersion, Log); }
-            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
-            {
-                Log("Launcher update check unavailable: " + ex.Message);
-            }
-            // Finish a download left by a terminated launcher before starting another session.
-            if (updater?.TryApplyPending() == true)
-            {
-                string updatedPath = updater.AppliedExecutablePath!;
-                updater.Dispose();
-                updater = null;
-                directoryLock.Dispose();
-                directoryLock = null;
-                var restart = new ProcessStartInfo(updatedPath) { WorkingDirectory = root, UseShellExecute = false };
-                foreach (string argument in args) restart.ArgumentList.Add(argument);
-                using var updated = Process.Start(restart) ?? throw new IOException("Could not start the updated launcher. Run SCPSL-ModLaunch again.");
-                await updated.WaitForExitAsync();
-                return updated.ExitCode;
-            }
-            // Independent of game cancellation: even broken arguments, files or recovery must not skip updates.
-            updateCheck = updater?.CheckAsync();
-            LaunchArguments arguments = GameArguments.Parse(args);
-            restoreAfterGame = !arguments.NoRestore;
-            _ = LauncherInstallation.ResolveGameDirectory(processPath);
-            GameProcessGuard.EnsureStopped(root);
-            using (StartupPhase.Start(Log, "metadata cache load")) verification = new FileVerificationCache(root, Log);
-            transaction = new SessionTransaction(root, Log, verification: verification);
-            try { journal = transaction.LoadPending(); }
-            catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException or InvalidDataException or UnauthorizedAccessException)
-            {
-                throw new RestorationException(["Recovery journal could not be validated: " + ex.Message]);
-            }
-            bool reuseActiveSession = false;
-            string? dotnetRoot = null;
-            if (journal != null && SessionLaunchRouting.CanReuse(arguments, journal))
-            {
-                try
-                {
-                    using (StartupPhase.Start(Log, "active session verification")) transaction.VerifyActive(journal);
-                    dotnetRoot = string.IsNullOrWhiteSpace(journal.DotnetRoot)
-                        ? HostRuntime.Resolve().DotnetRoot : HostRuntime.ResolveFromRoot(journal.DotnetRoot).DotnetRoot;
-                    reuseActiveSession = true;
-                    Log("Reusing the active modded files and retained vanilla backups.");
-                }
-                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
-                {
-                    Log("The pending session cannot be reused; restoring it first: " + ex.Message);
-                }
-            }
-            if (journal != null && !reuseActiveSession)
-            {
-                bool continuePreparing = SessionLaunchRouting.ShouldPrepareAfterRestoration(arguments, journal);
-                Log("Restoring the pending session before doing anything else.");
-                RestoreResult recovered;
-                using (StartupPhase.Start(Log, "interrupted session restoration")) recovered = transaction.Restore(journal);
-                if (!recovered.Success) throw new RestorationException(recovered.Failures);
-                journal = null;
-                RuntimeInstallation.CaptureGeneratedFiles(root, Log, verification);
-                verification.Save();
-                using (StartupPhase.Start(Log, "cache maintenance")) CacheMaintenance.BeforePreparation(root, Log);
-                if (!continuePreparing)
-                {
-                    finishingInstallation = true;
-                    LauncherInstallation.Complete(root, processPath, Log);
-                    finishingInstallation = false;
-                    Dialog("SCPSL-ModLaunch recovery", "Original game files restored. You can now launch vanilla, or run SCPSL-ModLaunch again for a modded session.", false);
-                    return 0;
-                }
-                Log("Original game files restored; continuing with the requested action.");
-            }
-            if (!reuseActiveSession)
-            {
-                using (StartupPhase.Start(Log, "preflight and cache maintenance"))
-                {
-                    RuntimeInstallation.Preflight(root, arguments.NoMelonLoader);
-                    CacheMaintenance.BeforePreparation(root, Log);
-                }
-                if (arguments.RecoverOnly)
-                {
-                    Log("No unfinished session exists; loader entry points are inactive.");
-                    finishingInstallation = true;
-                    LauncherInstallation.Complete(root, processPath, Log);
-                    finishingInstallation = false;
-                    return 0;
-                }
-                string settingsPath = FileOps.SafePath(cache, "settings.json");
-                ModLaunchSettings settings = File.Exists(settingsPath) ? FileOps.ReadJson<ModLaunchSettings>(settingsPath) : new ModLaunchSettings();
-                if (!File.Exists(settingsPath)) FileOps.WriteJson(settingsPath, settings);
-                using (StartupPhase.Start(Log, "bundled adapter verification")) ExtractBundledAdapter(cache, verification);
-                var preparation = new PreparationService(Log);
-                PreparedSession prepared;
-                using (StartupPhase.Start(Log, "preparation total"))
-                    prepared = await preparation.PrepareAsync(root, cache, settings, cancellation.Token, verification,
-                        arguments.NoMelonLoader, forceRebuild: arguments.Repair);
-                cancellation.Token.ThrowIfCancellationRequested();
-                GameProcessGuard.EnsureStopped(root);
-                RuntimeInstallation.Preflight(root, arguments.NoMelonLoader);
-                if (!prepared.SkipMelonLoader)
-                {
-                    using (StartupPhase.Start(Log, "installed runtime validation"))
-                        RuntimeInstallation.InstallPersistentFiles(root, prepared, Log, verification);
-                }
-                using (StartupPhase.Start(Log, "successful preparation maintenance")) CacheMaintenance.AfterSuccessfulPreparation(root, prepared, Log);
-                if (!prepared.SkipMelonLoader)
-                {
-                    using (StartupPhase.Start(Log, "bundled native bootstrap selection")) SelectBundledNativeBootstrap(cache, prepared);
-                    LoaderConfig.Update(FileOps.SafePath(root, "UserData/Loader.cfg"), prepared.DotnetRoot);
-                }
-                dotnetRoot = prepared.DotnetRoot;
-                Log("Backing up original files and activating the modded session...");
-                using (StartupPhase.Start(Log, "original verification and backups")) journal = transaction.Create(prepared);
-                using (StartupPhase.Start(Log, "verification metadata persistence")) verification.Save();
-            }
-            SessionJournal activeJournal = journal ?? throw new InvalidOperationException("The modded session journal is missing.");
-            bool retainFiles = false;
             try
             {
-                if (!activeJournal.SkipMelonLoader)
-                    RuntimeInstallation.DisableGeneratorRemoteLookup(root, Log);
-                if (!reuseActiveSession)
-                    using (StartupPhase.Start(Log, "session activation")) transaction.Activate(activeJournal);
-                else
-                    transaction.ApplyBootConfigToRetainedSession(activeJournal);
-                verification.LogSummary();
-                cancellation.Token.ThrowIfCancellationRequested();
-                if (arguments.NoStart)
+                var launcherVersion = Assembly.GetExecutingAssembly().GetName().Version!;
+                Log($"SCPSL-ModLaunch {launcherVersion.ToString(launcherVersion.Revision > 0 ? 4 : 3)}");
+                if (arguments.ManualRestore)
                 {
-                    retainFiles = true;
-                    Log("Modded files are ready. SCP:SL was not started.");
+                    bool restored = backup.Restore(paths => Confirm("Restore game files",
+                        "Restore the retained originals over these changed or missing files?\n\n" + string.Join("\n", paths),
+                        "RESTORE", fromGui, interactiveConsole));
+                    Log(restored ? "Original files restored and verified." : "Restore cancelled.");
+                    return restored ? 0 : 1;
                 }
-                else
+                if (arguments.ManualBackup && !arguments.Patch)
                 {
-                    using var game = new Process { StartInfo = GameArguments.StartInfo(root, dotnetRoot!, arguments.GameArguments) };
-                    using (StartupPhase.Start(Log, "SCP:SL process creation"))
-                        if (!game.Start()) throw new IOException("SCP:SL could not be started.");
+                    backup.Create();
+                    Log("Game backup verified.");
+                    return 0;
+                }
+
+                var settings = ModLaunchSettings.Load(root);
+                bool checkForUpdates = arguments.CheckForUpdates ?? settings.CheckForUpdates;
+                if (!arguments.Patch && settings.MelonLoaderVersion != PersistentTools.MelonVersion)
+                    throw new InvalidDataException($"Set melonLoaderVersion to {PersistentTools.MelonVersion} in .modlaunch/settings.json.");
+                using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+                http.DefaultRequestHeaders.UserAgent.ParseAdd("SCPSL-ModLaunch/" + launcherVersion.ToString(3));
+                http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+                var tools = new PersistentTools(cache, http, Embedded, Log);
+                var installation = new PersistentInstallation(root, tools, Embedded, Log);
+                await installation.PrepareAsync(arguments.Patch, createBackup: !arguments.Patch || arguments.ManualBackup,
+                    checkForUpdates, conflict => Confirm("ModPatch update conflict",
+                        "Replace these locally changed tools with the upstream versions?\n\n" + conflict,
+                        "UPDATE", fromGui, interactiveConsole), cancellation.Token);
+                if (arguments.Patch)
+                {
+                    Log("In-place Patch complete. Launch will complete the loader installation.");
+                    return 0;
+                }
+
+                LauncherUpdater? updater = null;
+                if (checkForUpdates && string.Equals(executable, FileOps.SafePath(root, LauncherInstallation.ExecutableName), StringComparison.OrdinalIgnoreCase))
+                {
+                    try { updater = new LauncherUpdater(root, executable, launcherVersion, Log); }
+                    catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
+                    { Log("Launcher update unavailable: " + ex.Message); }
+                }
+                using (updater)
+                {
+                    cancellation.Token.ThrowIfCancellationRequested();
+                    backup.EnsureIdle();
+                    using var game = Process.Start(GameArguments.StartInfo(root, HostRuntime.Resolve().DotnetRoot, arguments.GameArguments))
+                        ?? throw new IOException("SCP:SL could not be started.");
                     gameStarted = true;
-                    startup.Stop();
-                    Log($"Startup total to SCP:SL process start: {startup.Elapsed.TotalMilliseconds:F1} ms.");
-                    // If recording the PID fails, we still must wait before touching the running game's files.
-                    try { transaction.RecordGameProcess(activeJournal, game); }
-                    catch (Exception ex) { Log("Could not record game PID; waiting for exit before recovery: " + ex.Message); }
-                    Log(arguments.NoRestore ? "SCP:SL is running. Modded files will remain active after it closes." : "SCP:SL is running. Close the game normally to restore vanilla files.");
+                    Log("SCP:SL is running.");
                     await game.WaitForExitAsync(CancellationToken.None);
                     Log($"SCP:SL exited with code {game.ExitCode}.");
                     gameStarted = false;
-                    retainFiles = arguments.NoRestore;
+                    if (updater != null)
+                    {
+                        await updater.CheckAsync();
+                        updater.TryApplyPending();
+                    }
                 }
+                return 0;
             }
-            finally
-            {
-                GameProcessGuard.EnsureStopped(root);
-                if (retainFiles)
-                {
-                    verification.Save();
-                    Log("Modded files remain active; vanilla backups and the recovery journal have been retained. Run without --modlaunch-no-restore to restore vanilla and exit.");
-                }
-                else
-                {
-                    RestoreResult restored;
-                    using (StartupPhase.Start(Log, "session restoration")) restored = transaction.Restore(activeJournal);
-                    if (!restored.Success) throw new RestorationException(restored.Failures);
-                    journal = null;
-                    using (StartupPhase.Start(Log, "generated file capture")) RuntimeInstallation.CaptureGeneratedFiles(root, Log, verification);
-                    verification.Save();
-                    CacheMaintenance.CleanCompletedSessions(root, Log);
-                }
-            }
-            finishingInstallation = true;
-            if (retainFiles) LauncherInstallation.CompleteRetainedSession(root, processPath, Log);
-            else LauncherInstallation.Complete(root, processPath, Log);
-            finishingInstallation = false;
-            return 0;
+            catch (Exception ex) { return ReportError(ex, fromGui); }
+            finally { lock (LogGate) logFile = null; }
         }
-        catch (Exception ex)
-        {
-            string message = ex is OperationCanceledException ? "Preparation cancelled." : ex.Message;
-            if (journal != null && ex is not RestorationException)
-                message += "\n\nAn unfinished session remains. Close SCP:SL and rerun SCPSL-ModLaunch to recover before launching vanilla.";
-            if (ex is RestorationException)
-                message += "\n\nVerify SCP:SL files in Steam: Properties > Installed Files > Verify integrity. Rerun SCPSL-ModLaunch for recovery. Steam verification may not remove an extra version.dll; do not launch vanilla while that loader entry point remains. Backups and the recovery journal have been retained.";
-            if (finishingInstallation)
-                message += (journal is null ? "\n\nThe game files are restored, but " : "\n\nModded files and vanilla recovery backups have been retained, but ") +
-                    "launcher relocation or shortcut setup is incomplete. A remaining SCPSL-ModLaunch.exe in the game root can block vanilla startup. Resolve the reported problem, then run the available launcher with --modlaunch-recover-only to restore vanilla files and finish setup.";
-            Log(message);
-            Dialog("SCPSL-ModLaunch", message, true);
-            return ex is RestorationException ? 2 : 1;
-        }
-        finally
-        {
-            try
-            {
-                if (updateCheck != null) await updateCheck;
-                // Runs after both success and failure. Only launcher files are replaced here;
-                // a game's pending recovery journal is preserved for the next invocation.
-                updater?.TryApplyPending();
-            }
-            finally
-            {
-                updater?.Dispose();
-                Console.CancelKeyPress -= cancelHandler;
-                directoryLock?.Dispose();
-                lock (LogGate) { logFile = null; writer?.Dispose(); }
-            }
-        }
+        catch (Exception ex) { return ReportError(ex, fromGui); }
+        finally { Console.CancelKeyPress -= cancelHandler; }
     }
 
-    private static void SelectBundledNativeBootstrap(string cache, PreparedSession prepared)
+    private static int ReportError(Exception ex, bool fromGui)
     {
-        using Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("native-bootstrap-pr13.zip")
-            ?? throw new InvalidDataException("The packaged PR13 native bootstrap is missing. Use a complete SCPSL-ModLaunch release package.");
-        BundledNativeBootstrap.InstallAndSelect(cache, prepared, resource, Log);
+        string message = ex is OperationCanceledException ? "Preparation cancelled." : ex.Message;
+        Log(message);
+        if (fromGui) Dialog("SCPSL-ModLaunch", message);
+        return 1;
     }
 
-    private static void ExtractBundledAdapter(string cache, FileVerificationCache verification)
+    private static bool Confirm(string title, string message, string keyword, bool fromGui, bool interactiveConsole)
     {
-        using Stream? resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("adapter-bundled.zip");
-        if (resource == null) return;
-        BundledAdapterInstallation.Install(cache, resource, verification: verification);
+        if (fromGui)
+            return MessageBox.Show(message, title, MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        if (!interactiveConsole || Console.IsInputRedirected || Console.IsOutputRedirected || !Environment.UserInteractive)
+            throw new IOException(title + " requires confirmation.\n" + message);
+        Console.WriteLine(message);
+        Console.Write($"Type {keyword} to confirm: ");
+        return Console.ReadLine() == keyword;
     }
+
+    private static string ExecutablePath() => Environment.ProcessPath ?? throw new IOException("Cannot locate SCPSL-ModLaunch.exe.");
+    private static Stream? Embedded(string name) => Assembly.GetExecutingAssembly().GetManifestResourceStream(name);
 
     private static void Log(string message)
     {
@@ -316,14 +186,12 @@ internal static class Program
         }
     }
 
-    private static void Dialog(string title, string message, bool error)
+    private static void Dialog(string title, string message)
     {
         if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("MODLAUNCH_NO_DIALOG") != "1")
-            _ = MessageBoxW(IntPtr.Zero, message, title, error ? 0x10u : 0x40u);
+            _ = MessageBoxW(IntPtr.Zero, message, title, 0x10u);
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int MessageBoxW(IntPtr parent, string text, string caption, uint type);
-
-    private sealed class RestorationException(IEnumerable<string> failures) : IOException("Some game files could not be restored:\n" + string.Join("\n", failures));
 }

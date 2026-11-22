@@ -1,70 +1,46 @@
 # SCPSL-ModLaunch
 
-A Windows launcher that prepares **SCP: Secret Laboratory** for modded play using [SCPSL-ModPatch](https://github.com/AnomalyLabsIO/SCPSL-ModPatch) and **MelonLoader 0.7.3**. It patches the game, sets up the mod loader, and restores the original game files after the game closes by default.
+A Windows launcher that installs mods for **SCP: Secret Laboratory** using SCPSL-ModPatch and MelonLoader 0.7.3. The launcher stays beside `SCPSL.exe`. The game stays modded after exit until you choose **Restore originals**.
 
-Modded clients disable central authentication and the external anti-cheat. Patched clients can play with the `host` command, or connecting to servers with `online_mode` disabled.
+Modded clients disable central authentication and the external anti-cheat. Patched clients can use the `host` command or connect to servers with `online_mode` disabled.
 
+## Install and use
 
-## Game compatibility
+1. Install the Windows x64 .NET 6 Desktop Runtime, version 6.0.36 or later in the 6.0 series.
+2. Download `SCPSL-ModLaunch.exe` and put it beside `SCPSL.exe`. [Releases](https://github.com/AnomalyLabsIO/SCPSL-ModLaunch/releases)
+3. Select **Launch** to back up and patch the game, install the loader, generate interop assemblies and start SCP:SL. **Patch** backs up and patches the ModPatch inputs and exits. A later **Launch** finishes installing the loader.
 
-I've tested from `14.2.7` through `14.2.9`. `15.0.0` beta support is being tested and will be added later.
+**Restore originals** verifies the retained backup and restores the managed files. It asks before overwriting a file whose contents differ from both the backup and the recorded modded state. An unattended CLI reports those paths and exits. MelonLoader, settings and user mods stay installed. The backup mirrors the original paths under `.modlaunch/backup`.
 
-Other game versions supported by ModPatch may work, but have not been tested.
+If the previous launcher left an active session, use its **Restore** action before switching to this launcher.
 
+**Check for updates** defaults to on and is saved per game directory. When enabled, the launcher checks the ModPatch engine and definition independently. A newer upstream version requires confirmation if it would overwrite locally edited files under `.modlaunch/tools`. The launcher checks for its own update after the game exits. Both update preferences allow downloads for missing generator dependencies.
 
-## How to use it:
+The EXE embeds the local ModPatch beta compatibility export, the full MelonLoader 0.7.3 x64 distribution and the native bootstrap. MelonLoader's installed generator DLLs remain stock. During preparation, the launcher retries with its bundled compatibility fix if the stock generator produces duplicate types or invalid nesting on Unity 6.4 or later. Live acceptance on SCP:SL 14.2.9 and the 15.0 beta is pending.
 
-Prerequisites: 
-- A separate copy of the game folder is recommended, but the launcher does restore the original game on close.
-- Windows .NET 6 Desktop Runtime (x64), version 6.0.36 or later
-1. Download `SCPSL-ModLaunch-win-x64.zip` from [Releases](https://github.com/AnomalyLabsIO/SCPSL-ModLaunch/releases).
-2. Extract `SCPSL-ModLaunch.exe` beside `SCPSL.exe` in the game folder.
-3. Open `SCPSL-ModLaunch.exe` and select **Launch**. The launcher prepares the game and installs MelonLoader automatically. Initial preparation requires internet access and may take a few minutes.
-4. Quit the game normally and let the launcher finish restoring the original files.
+## Adding mods
 
-When closed, the executable moves into `.modlaunch` and creates two shortcuts in the game folder:
+Copy compatible files into the `Mods`, `Plugins`, `UserLibs` and `UserData` folders in your installation. The GUI can enable or disable detected mods.
 
-- **SCPSL ModLaunch** — launch directly through the command line.
-- **SCPSL ModLaunch GUI** — open the graphical interface to manage mods and launch options.
+## Command line
 
-> You can add one of the shortcuts above to Steam as a non-Steam game to launch the modded client directly.
-
-
-## Adding mods:
-
-Copy compatible MelonLoader mod DLLs into the `Mods`, `Plugins`, `UserLibs`, and `UserData` folders in your game directory.
-
-
-### Command line:
-
-You can also launch without opening the graphical interface. After installation, run this from the game folder:
-
-```bat
-".modlaunch\SCPSL-ModLaunch.exe" --modlaunch-cli
-```
-
-Game arguments are passed through to SCP:SL. The following options control the launcher:
-
-| Option | Description |
+| Option | Behavior |
 | --- | --- |
-| `--modlaunch-cli` | Use command-line mode. Supplying launch options or game arguments also selects this mode. |
-| `--modlaunch-gui` | Open the graphical interface. Use alone. |
-| `--modlaunch-launch` | Restore an existing session if needed, then continue preparing and launching. |
-| `--modlaunch-repair` | Rebuild preparation, restoring an existing session first. |
-| `--modlaunch-no-restore` | Keep modded files active after the game closes, or reuse an existing active session. |
-| `--modlaunch-no-melonloader` | Patch the game without installing or preparing MelonLoader. |
-| `--modlaunch-no-start` | Prepare the game without starting it. Leaves modded files active. |
-| `--modlaunch-recover-only` | Restore the original files and exit. Use without other launch options or game arguments. |
+| `--modlaunch-cli` | Complete or verify the installation, launch SCP:SL and wait for exit. |
+| `--modlaunch-gui` | Open the GUI. Starting the launcher without arguments also opens it. |
+| `--modlaunch-backup` | Create or verify the retained backup and exit. |
+| `--modlaunch-backup --modlaunch-patch` | Back up and patch in place without starting SCP:SL. |
+| `--modlaunch-patch` | Patch in place using a valid existing backup. |
+| `--modlaunch-restore` | Restore the retained originals and exit. |
+| `--modlaunch-check-updates` / `--modlaunch-no-check-updates` | Override the saved preference for Launch or Patch. |
 
-The three `--modlaunch-no-*` options can be combined. Add `--modlaunch-no-start` to `--modlaunch-repair` to rebuild without launching.
+Game arguments are forwarded during Launch. Put any literal launcher-style argument after `--`. Scripts using retired staged-launch flags receive an error.
 
-If modded files were left active, `--modlaunch-cli` alone restores them and exits. Add `--modlaunch-launch` to restore and continue into a fresh modded session, or use `--modlaunch-no-restore` to reuse the active files.
+## Downloads
 
+- `SCPSL-ModLaunch.exe` is the single-file Windows x64 launcher.
+- `SCPSL-ModLaunch-win-x64.zip` includes the same launcher, documentation and license notices.
 
-## What download should I use?
-
-- `SCPSL-ModLaunch-win-x64.zip` — the full Windows x64 download, including the launcher, documentation, and license notices.
-- `SCPSL-ModLaunch.exe` — the launcher executable, uncompressed and some browsers may block downloading the file type.
 
 
 ## Linux Support

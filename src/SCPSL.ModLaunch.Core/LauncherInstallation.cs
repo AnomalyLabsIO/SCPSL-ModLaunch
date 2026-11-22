@@ -30,7 +30,8 @@ public static class LauncherInstallation
         FileOps.RejectLink(root);
         // A missing retail EXE must not prevent recovery of an interrupted replacement.
         if (requireGameFiles && !File.Exists(FileOps.SafePath(root, "SCPSL.exe")) &&
-            !File.Exists(FileOps.SafePath(root, PrivateDirectory + "/session.json")))
+            !File.Exists(FileOps.SafePath(root, PrivateDirectory + "/session.json")) &&
+            !new GameFileBackup(root).IsAvailable())
             throw new InvalidDataException($"Place {ExecutableName} beside SCPSL.exe or in that game's {PrivateDirectory} directory.");
         return root;
     }

@@ -38,7 +38,7 @@ public sealed class PreparationService
     }
 
     public async Task<PreparedSession> PrepareAsync(string gameDirectory, string cacheDirectory, ModLaunchSettings settings, CancellationToken ct,
-        FileVerificationCache? verification = null, bool skipMelonLoader = false, bool forceRebuild = false)
+        FileVerificationCache? verification = null, bool skipMelonLoader = false, bool forceRebuild = false, bool checkForUpdates = true)
     {
         if (!skipMelonLoader && settings.MelonLoaderVersion != MelonVersion)
             throw new InvalidOperationException($"This launcher build targets MelonLoader {MelonVersion}. Update the melonLoaderVersion setting to match.");
@@ -56,7 +56,17 @@ public sealed class PreparationService
         using (StartupPhase.Start(_log, "game input verification"))
             inputs = CaptureInputs(gameDirectory, verification);
         var inputKey = ComputeHash(JsonSerializer.Serialize(inputs, JsonDefaults.Options));
-        _log("Checking the adapter and upstream patch resources...");
+        if (!checkForUpdates && !forceRebuild)
+        {
+            var local = FindOfflineSession(cacheDirectory, inputKey, settings, verification, skipMelonLoader: skipMelonLoader);
+            if (local != null)
+            {
+                local.DotnetRoot = hostRuntime.DotnetRoot;
+                _log("Update checks disabled. Reusing the verified local preparation.");
+                return local;
+            }
+        }
+        _log(checkForUpdates ? "Checking the adapter and upstream patch resources..." : "Using locally packaged patch resources.");
         string adapter;
         PatchResources resources;
         try
@@ -65,11 +75,11 @@ public sealed class PreparationService
             {
                 // Published adapters can predate the option which suppresses interop generation.
                 // The packaged adapter and this launcher always support the same preparation modes.
-                adapter = skipMelonLoader
-                    ? FindBundledAdapter(cacheDirectory) ?? throw new InvalidDataException("Patch-only preparation requires the packaged headless adapter. Use a complete SCPSL-ModLaunch release package.")
+                adapter = skipMelonLoader || !checkForUpdates
+                    ? FindBundledAdapter(cacheDirectory) ?? throw new InvalidDataException("This preparation requires the packaged headless adapter. Use a complete SCPSL-ModLaunch release package.")
                     : await ResolveAdapterAsync(cacheDirectory, settings.AdapterRepository, ct);
             }
-            resources = await ResolvePatchResourcesAsync(cacheDirectory, adapter, ct);
+            resources = await ResolvePatchResourcesAsync(cacheDirectory, adapter, ct, checkForUpdates);
         }
         catch (Exception ex) when (IsUnavailable(ex, ct))
         {
@@ -342,19 +352,23 @@ public sealed class PreparationService
         return null;
     }
 
-    internal async Task<PatchResources> ResolvePatchResourcesAsync(string cacheDirectory, string adapter, CancellationToken ct)
+    internal async Task<PatchResources> ResolvePatchResourcesAsync(string cacheDirectory, string adapter, CancellationToken ct,
+        bool checkForUpdates = true)
     {
         string revision = "";
-        string fallbackReason = "Fork pattern resources are unavailable online";
+        string fallbackReason = checkForUpdates ? "Fork pattern resources are unavailable online" : "Update checks disabled";
         System.Text.Json.Nodes.JsonObject? document = null;
         try
         {
-            using var commit = JsonDocument.Parse(await _artifacts.GetTextAsync($"https://api.github.com/repos/{ModPatchRepository}/commits/master", ct));
-            revision = commit.RootElement.GetProperty("sha").GetString() ?? "";
-            if (!ArtifactCache.IsHash(revision, 40)) throw new InvalidDataException("The ModPatch fork did not provide an immutable revision.");
-            string text = await _artifacts.GetTextAsync($"https://raw.githubusercontent.com/{ModPatchRepository}/{revision}/Shared_Files/{ModPatchBundle.Manifest}", ct);
-            if (ModPatchBundle.TryPinPatternManifest(text, revision, out var pinned)) document = pinned;
-            else fallbackReason = "The published fork manifest contains only legacy offset patches";
+            if (checkForUpdates)
+            {
+                using var commit = JsonDocument.Parse(await _artifacts.GetTextAsync($"https://api.github.com/repos/{ModPatchRepository}/commits/master", ct));
+                revision = commit.RootElement.GetProperty("sha").GetString() ?? "";
+                if (!ArtifactCache.IsHash(revision, 40)) throw new InvalidDataException("The ModPatch fork did not provide an immutable revision.");
+                string text = await _artifacts.GetTextAsync($"https://raw.githubusercontent.com/{ModPatchRepository}/{revision}/Shared_Files/{ModPatchBundle.Manifest}", ct);
+                if (ModPatchBundle.TryPinPatternManifest(text, revision, out var pinned)) document = pinned;
+                else fallbackReason = "The published fork manifest contains only legacy offset patches";
+            }
         }
         catch (Exception ex) when (ex is HttpRequestException { StatusCode: HttpStatusCode.NotFound } || IsUnavailable(ex, ct))
         {

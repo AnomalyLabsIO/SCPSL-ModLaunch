@@ -79,6 +79,52 @@ public sealed class GeneratedAssemblyValidationTests
         Assert.Throws<InvalidDataException>(() => GeneratedAssemblyValidation.Validate(path));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Unity64RetriesStockOutputWithDuplicateTypesOrInvalidNesting(bool duplicate)
+    {
+        using var game = new TestGame();
+        string output = Directory.CreateDirectory(Path.Combine(game.Root, "interop")).FullName;
+        var attempts = new List<bool>();
+        int count = MelonInteropAssemblyGenerator.GenerateValidatedInterop(output, "6000.4.11", true, stock =>
+        {
+            attempts.Add(stock);
+            Assert.Empty(Directory.GetFiles(output));
+            if (!stock)
+                WriteAssembly(output, ("Fixture", "Parent", TypeAttributes.Public, 0),
+                    ("", "<>O", TypeAttributes.NestedPrivate, 1));
+            else if (duplicate)
+                WriteAssembly(output, ("", "<>O", TypeAttributes.NotPublic, 0), ("", "<>O", TypeAttributes.NotPublic, 0));
+            else
+                WriteAssembly(output, ("", "<>O", TypeAttributes.NestedPrivate, 0));
+        });
+        Assert.Equal(new[] { true, false }, attempts);
+        Assert.Equal(1, count);
+    }
+
+    [Theory]
+    [InlineData("6000.0.43", true, false, 1)]
+    [InlineData("6000.4.11", false, false, 1)]
+    [InlineData("6000.4.11", true, true, 1)]
+    [InlineData("6000.4.11", true, false, 2)]
+    public void InteropValidationRejectsInvalidOutputEvenAfterRetry(string unityVersion, bool useStock, bool malformedPe, int expectedAttempts)
+    {
+        using var game = new TestGame();
+        string output = Directory.CreateDirectory(Path.Combine(game.Root, "interop")).FullName;
+        var attempts = new List<bool>();
+        Assert.Throws<InvalidDataException>(() =>
+            MelonInteropAssemblyGenerator.GenerateValidatedInterop(output, unityVersion, useStock, stock =>
+            {
+                attempts.Add(stock);
+                if (malformedPe) File.WriteAllText(Path.Combine(output, "broken.dll"), "not a managed PE");
+                else WriteAssembly(output, ("", "<>O", TypeAttributes.NestedPrivate, 0));
+            }));
+        Assert.Equal(expectedAttempts, attempts.Count);
+        Assert.Equal(useStock, attempts[0]);
+        if (expectedAttempts == 2) Assert.False(attempts[1]);
+    }
+
     private static string WriteAssembly(string directory, params (string Namespace, string Name, TypeAttributes Visibility, int Parent)[] types)
     {
         var metadata = new MetadataBuilder();

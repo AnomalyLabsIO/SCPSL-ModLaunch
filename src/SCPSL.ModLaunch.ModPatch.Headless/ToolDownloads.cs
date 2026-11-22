@@ -8,6 +8,7 @@ internal static class ToolDownloads
 {
     private static readonly HttpClient Client = CreateClient();
     public static string CacheDirectory { get; set; } = "";
+    internal static bool PreserveLegacyCache { get; set; }
     private static HttpClient CreateClient()
     {
         var client = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
@@ -20,6 +21,13 @@ internal static class ToolDownloads
         using var stream = File.OpenRead(path);
         using var algorithm = SHA256.Create();
         return Convert.ToHexString(algorithm.ComputeHash(stream));
+    }
+
+    internal static bool IsCached(string url)
+    {
+        string file = Path.Combine(CacheDirectory, CacheName(new Uri(url)));
+        return File.Exists(file) && File.Exists(file + ".sha256") &&
+            Hash(file).Equals(File.ReadAllText(file + ".sha256"), StringComparison.OrdinalIgnoreCase);
     }
 
     public static string Download(string url, string? expectedSha256 = null, CancellationToken ct = default)
@@ -39,6 +47,7 @@ internal static class ToolDownloads
             string actual = Hash(previous);
             if (!actual.Equals(File.ReadAllText(previous + ".sha256"), StringComparison.OrdinalIgnoreCase) ||
                 expectedSha256 != null && !actual.Equals(expectedSha256, StringComparison.OrdinalIgnoreCase)) continue;
+            if (PreserveLegacyCache) return previous;
             File.Move(previous, cached);
             File.Move(previous + ".sha256", hashPath, overwrite: true);
             if (oldRoot != CacheDirectory && !Directory.EnumerateFileSystemEntries(oldRoot).Any()) Directory.Delete(oldRoot);
@@ -49,8 +58,9 @@ internal static class ToolDownloads
             if (actual == File.ReadAllText(hashPath) && (expectedSha256 == null || actual.Equals(expectedSha256, StringComparison.OrdinalIgnoreCase)))
             {
                 // Successful use participates in bounded cache retention without changing identity.
-                try { File.SetLastWriteTimeUtc(cached, DateTime.UtcNow); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                if (!PreserveLegacyCache)
+                    try { File.SetLastWriteTimeUtc(cached, DateTime.UtcNow); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
                 return cached;
             }
         }

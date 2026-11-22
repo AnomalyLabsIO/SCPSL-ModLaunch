@@ -145,6 +145,19 @@ public sealed class ForkPatchEngineTests
             JsonNode.Parse(File.ReadAllText(resources.Path))!.ToJsonString());
     }
 
+    [Fact]
+    public async Task DisabledDefinitionChecksDoNotContactTheReleaseService()
+    {
+        using var game = new TestGame();
+        CreateBundle(game.Root, MixedManifest);
+        using var http = new HttpClient(new Handler(_ => throw new InvalidOperationException("Unexpected HTTP request.")));
+        var service = new PreparationService(_ => { }, http);
+        var resources = await service.ResolvePatchResourcesAsync(Path.Combine(game.Root, ".modlaunch"),
+            Path.Combine(game.Root, "adapter.exe"), default, checkForUpdates: false);
+        Assert.StartsWith("bundled-", resources.Revision);
+        Assert.Equal(resources.Sha256, FileOps.Hash(resources.Path));
+    }
+
     [Theory]
     [InlineData(HttpStatusCode.NotFound, false)]
     [InlineData(HttpStatusCode.NotFound, true)]
@@ -359,6 +372,21 @@ public sealed class ForkPatchEngineTests
     }
 
     [Fact]
+    public void TypeTreeOnlyRewriteIsRejected()
+    {
+        using var fixture = new ReportFixture(alreadyCorrect: true);
+        string relative = GameFileContract.BundleVersionPath;
+        string asset = Path.Combine(fixture.Game.Root, relative);
+        File.AppendAllText(asset, "embedded types");
+        fixture.Report["bundleVersion"]!["typeTreesAdded"] = true;
+        fixture.Report["modifiedFiles"]!.AsArray().Add(JsonSerializer.SerializeToNode(new
+        {
+            path = asset, beforeSha256 = fixture.Originals[relative], afterSha256 = FileOps.Hash(asset)
+        }));
+        Assert.Throws<InvalidDataException>(() => fixture.Validate());
+    }
+
+    [Fact]
     public void ManifestBuildTypeOverrideRequiresItsAdditionalAppliedOutcome()
     {
         using var fixture = new ReportFixture();
@@ -441,6 +469,7 @@ public sealed class ForkPatchEngineTests
     [InlineData("bundle-invalid-before")]
     [InlineData("bundle-wrong-after")]
     [InlineData("bundle-wrong-status")]
+    [InlineData("bundle-invalid-type-tree-outcome")]
     [InlineData("bundle-unreported-change")]
     [InlineData("bundle-wrong-before-hash")]
     [InlineData("bundle-wrong-after-hash")]
@@ -471,6 +500,7 @@ public sealed class ForkPatchEngineTests
             case "bundle-invalid-before": report["bundleVersion"]!["before"] = "unknown"; break;
             case "bundle-wrong-after": report["bundleVersion"]!["after"] = "14.1.0"; break;
             case "bundle-wrong-status": report["bundleVersion"]!["status"] = "already-correct"; break;
+            case "bundle-invalid-type-tree-outcome": report["bundleVersion"]!["typeTreesAdded"] = "true"; break;
             case "bundle-unreported-change": report["modifiedFiles"]!.AsArray().RemoveAt(2); break;
             case "bundle-wrong-before-hash": report["modifiedFiles"]![2]!["beforeSha256"] = new string('F', 64); break;
             case "bundle-wrong-after-hash": report["modifiedFiles"]![2]!["afterSha256"] = new string('F', 64); break;

@@ -87,6 +87,16 @@ public static class CacheMaintenance
         BeforePreparation(root, log);
     }
 
+    public static void CleanCompletedSession(string root, SessionJournal session, Action<string>? log = null)
+    {
+        string cache = RequireIdle(root);
+        if (!Guid.TryParseExact(session.Id, "N", out _))
+            throw new InvalidDataException("Invalid completed session ID.");
+        string relative = session.SchemaVersion >= 3 ? CacheLayout.SessionFolder(session.Id) : "sessions/" + session.Id;
+        string directory = FileOps.SafePath(cache, relative);
+        if (Directory.Exists(directory)) TryDeleteTree(cache, directory, log);
+    }
+
     public static void CleanCompletedSessions(string root, Action<string>? log = null)
     {
         string cache = RequireIdle(root);

@@ -10,6 +10,16 @@ public static class BundledNativeBootstrap
     public const long NativeDllLength = 11_058_688;
     private const long ArchiveLimit = 32L * 1024 * 1024;
 
+    internal static void ExtractPinned(string destination, Stream resource)
+    {
+        using var archive = new ZipArchive(resource, ZipArchiveMode.Read);
+        if (archive.Entries.Count != 1 || archive.Entries[0].FullName != "version.dll" ||
+            archive.Entries[0].Length != NativeDllLength)
+            throw new InvalidDataException("The bundled bootstrap archive has an unexpected layout.");
+        using var input = archive.Entries[0].Open();
+        Provisioning.PersistentTools.WriteResource(destination, input, NativeDllSha256);
+    }
+
     public static void InstallAndSelect(string cache, PreparedSession prepared, Stream? resource, Action<string>? log = null)
     {
         if (resource == null)

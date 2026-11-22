@@ -9,31 +9,33 @@ internal sealed class LauncherWindow : Form
     private readonly ThemeToggleButton themeToggle = new() { Size = new Size(36, 36), Margin = Padding.Empty, Anchor = AnchorStyles.Top | AnchorStyles.Right };
     private readonly ToolTip themeToolTip = new();
     private LauncherTheme theme;
-    private readonly Label gameVersion = ValueLabel();
-    private readonly Label melonVersion = ValueLabel();
-    private readonly Label patchStatus = ValueLabel();
-    private readonly Label nextStatus = ValueLabel();
     private readonly Label details = new() { AutoSize = true };
     private readonly Label modCount = new() { AutoSize = true, Text = "Checking mods…" };
     private readonly CheckedListBox mods = new() { Dock = DockStyle.Fill, CheckOnClick = true, IntegralHeight = false, BorderStyle = BorderStyle.FixedSingle, HorizontalScrollbar = true, AccessibleName = "Detected MelonLoader mods" };
-    private readonly CheckBox restoreVanilla = new() { Text = "Restore Vanilla game files on exit.", Checked = true, AutoSize = true, FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat, UseVisualStyleBackColor = SystemInformation.HighContrast, Margin = new Padding(0, 10, 0, 14) };
+    private readonly CheckBox checkUpdates = new() { Text = "Check for updates", Checked = true, AutoSize = true, FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat, UseVisualStyleBackColor = SystemInformation.HighContrast, Margin = new Padding(0, 10, 0, 14) };
     private readonly ThemeButton launch = ActionButton("Launch", "Launch game");
-    private readonly Button prepare = ActionButton("Patch game", "Prepare game files");
-    private readonly Button repair = ActionButton("Repair", "Rebuild preparation");
+    private readonly Button prepare = ActionButton("Patch", "Back up game files and patch this installation");
     private readonly Button restore = ActionButton("Restore originals", "Restore original game files");
-    private LauncherOverview? overview;
+    private bool hasBackup;
+    private bool legacySession;
     private bool updatingMods;
     private bool busy;
     private bool changingMod;
     private bool modListAvailable;
 
     internal GuiLaunchAction? SelectedAction { get; private set; }
-    internal bool RestoreVanillaOnExit => restoreVanilla.Checked;
+    internal bool CheckForUpdates => checkUpdates.Checked;
 
     internal LauncherWindow(string root)
     {
         this.root = root;
         theme = LauncherThemePreferences.Load(root);
+        try { checkUpdates.Checked = ModLaunchSettings.Load(root).CheckForUpdates; }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            checkUpdates.Enabled = false;
+            details.Text = "Cannot read launcher settings. " + ex.Message;
+        }
         Text = "SCPSL ModLaunch";
         using (var iconStream = typeof(LauncherWindow).Assembly.GetManifestResourceStream("SCPSL.ModLaunch.Icon.ico")!)
         using (var icon = new Icon(iconStream)) Icon = (Icon)icon.Clone();
@@ -46,9 +48,8 @@ internal sealed class LauncherWindow : Form
         MinimumSize = new Size(576, 570);
         ClientSize = new Size(560, 600);
         AutoScaleMode = AutoScaleMode.Dpi;
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20), ColumnCount = 1, RowCount = 8 };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20), ColumnCount = 1, RowCount = 7 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -65,26 +66,16 @@ internal sealed class LauncherWindow : Form
         var directoryLabel = new Label { Text = root, AutoSize = false, Height = 34, Dock = DockStyle.Top, AutoEllipsis = true, Margin = new Padding(0, 0, 0, 14), AccessibleName = "Game directory" };
         layout.Controls.Add(directoryLabel, 0, 1);
         mutedLabels.AddRange([directoryLabel, details]);
-        var summary = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Top, ColumnCount = 2, RowCount = 4, Margin = new Padding(0, 0, 0, 10) };
-        summary.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 125));
-        summary.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        AddStatus(summary, 0, "Game version", gameVersion);
-        AddStatus(summary, 1, "MelonLoader", melonVersion);
-        AddStatus(summary, 2, "ModPatch", patchStatus);
-        AddStatus(summary, 3, "Next action", nextStatus);
-        nextStatus.Font = new Font(Font, FontStyle.Bold);
-        layout.Controls.Add(summary, 0, 2);
-        details.Text = "Inspecting game files…";
         details.Margin = new Padding(0, 0, 0, 16);
-        layout.Controls.Add(details, 0, 3);
+        layout.Controls.Add(details, 0, 2);
         modCount.Font = new Font(Font, FontStyle.Bold);
         modCount.Margin = new Padding(0, 0, 0, 8);
-        layout.Controls.Add(modCount, 0, 4);
-        layout.Controls.Add(mods, 0, 5);
-        layout.Controls.Add(restoreVanilla, 0, 6);
+        layout.Controls.Add(modCount, 0, 3);
+        layout.Controls.Add(mods, 0, 4);
+        layout.Controls.Add(checkUpdates, 0, 5);
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true, Margin = Padding.Empty };
-        actions.Controls.AddRange([launch, prepare, repair, restore]);
-        layout.Controls.Add(actions, 0, 7);
+        actions.Controls.AddRange([launch, prepare, restore]);
+        layout.Controls.Add(actions, 0, 6);
         // Keep the existing initial keyboard focus; the theme button remains reachable with Tab.
         header.TabIndex = layout.Controls.Count;
         Controls.Add(layout);
@@ -94,9 +85,22 @@ internal sealed class LauncherWindow : Form
         launch.EnabledChanged += (_, _) => ApplyLaunchStyle();
         DpiChanged += (_, _) => ApplyLaunchStyle();
         launch.Click += (_, _) => SelectAction(GuiLaunchAction.Launch);
-        prepare.Click += (_, _) => SelectAction(GuiLaunchAction.Prepare);
-        repair.Click += (_, _) => SelectAction(GuiLaunchAction.Repair);
+        prepare.Click += (_, _) => SelectAction(GuiLaunchAction.Patch);
         restore.Click += (_, _) => SelectAction(GuiLaunchAction.Restore);
+        checkUpdates.Click += (_, _) =>
+        {
+            try
+            {
+                var settings = ModLaunchSettings.Load(root);
+                settings.CheckForUpdates = checkUpdates.Checked;
+                settings.Save(root);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+            {
+                checkUpdates.Checked = !checkUpdates.Checked;
+                MessageBox.Show(this, ex.Message, "Could not save update preference", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        };
         themeToggle.Click += (_, _) =>
         {
             theme = theme == LauncherTheme.Dark ? LauncherTheme.Light : LauncherTheme.Dark;
@@ -138,8 +142,8 @@ internal sealed class LauncherWindow : Form
             foreach (var label in mutedLabels) label.ForeColor = palette.MutedText;
             mods.BackColor = palette.Control;
             ApplyLaunchStyle();
-            restoreVanilla.FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat;
-            restoreVanilla.UseVisualStyleBackColor = SystemInformation.HighContrast;
+            checkUpdates.FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat;
+            checkUpdates.UseVisualStyleBackColor = SystemInformation.HighContrast;
             themeToggle.ShowSun = theme == LauncherTheme.Dark;
             themeToggle.AccessibleName = themeToggle.ShowSun ? "Switch to light theme" : "Switch to dark theme";
             themeToggle.AccessibleDescription = "Change the launcher theme and remember the selection.";
@@ -201,46 +205,26 @@ internal sealed class LauncherWindow : Form
         SetBusy(true);
         try
         {
-            var snapshot = await Task.Run(() =>
-            {
-                var info = LauncherInspection.Inspect(root);
-                try { return (Overview: info, Mods: ModCatalog.Read(root), ModError: (string?)null); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
-                { return (Overview: info, Mods: (IReadOnlyList<ModEntry>)Array.Empty<ModEntry>(), ModError: ex.Message); }
-            });
+            string legacy = FileOps.SafePath(root, ".modlaunch/session.json");
+            legacySession = File.Exists(legacy) || Directory.Exists(legacy);
+            if (legacySession) details.Text = "Restore the pending session with the previous launcher.";
+            try { hasBackup = new GameFileBackup(root).IsAvailable(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+            { details.Text = "Backup unavailable. " + ex.Message; }
+
+            var entries = await Task.Run(() => ModCatalog.Read(root));
             if (IsDisposed) return;
-            overview = snapshot.Overview;
-            gameVersion.Text = overview.GameVersion ?? "Detected during preparation";
-            melonVersion.Text = overview.MelonLoaderVersion ?? "Not installed";
-            patchStatus.Text = overview.ModPatchStatus;
-            nextStatus.Text = overview.NextActionText;
-            details.Text = string.Join(Environment.NewLine, overview.Details);
-            if (snapshot.ModError is not null) details.Text += Environment.NewLine + "Mods unavailable: " + snapshot.ModError;
-            modListAvailable = snapshot.ModError is null;
             updatingMods = true;
             mods.Items.Clear();
-            foreach (var entry in snapshot.Mods) mods.Items.Add(new ModItem(entry), entry.Enabled);
+            foreach (var entry in entries) mods.Items.Add(new ModItem(entry), entry.Enabled);
             updatingMods = false;
-            if (modListAvailable) UpdateModCount();
-            else modCount.Text = "Mods unavailable";
+            modListAvailable = true;
+            UpdateModCount();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             if (IsDisposed) return;
-            try
-            {
-                FileOps.WriteBytes(FileOps.SafePath(root, ".modlaunch/logs/gui-inspection-error.log"),
-                    System.Text.Encoding.UTF8.GetBytes(ex.ToString()));
-            }
-            catch (Exception loggingError) when (loggingError is IOException or UnauthorizedAccessException or InvalidDataException) { }
-            overview = new LauncherOverview(root, null, null, null, "Inspection unavailable", LauncherNextAction.Repair,
-                File.Exists(Path.Combine(root, ".modlaunch", "session.json")), false, false, [ex.Message]);
-            gameVersion.Text = "Unknown";
-            melonVersion.Text = "Unknown";
-            patchStatus.Text = overview.ModPatchStatus;
-            details.Text = ex.Message;
-            nextStatus.Text = "Repair";
-            modCount.Text = "Mods unavailable";
+            modCount.Text = "Mods unavailable. " + ex.Message;
         }
         finally { if (!IsDisposed) SetBusy(false); }
     }
@@ -276,13 +260,10 @@ internal sealed class LauncherWindow : Form
     {
         busy = value;
         UseWaitCursor = value;
-        mods.Enabled = !value && modListAvailable;
-        launch.Enabled = !value && overview is not null;
-        prepare.Enabled = !value && overview is not null;
-        repair.Enabled = !value && overview is not null;
-        restore.Enabled = !value && overview?.HasSession == true;
-        prepare.Visible = overview?.NextActionText != "Ready";
-        if (overview?.NextActionText == "Repair") prepare.Visible = false;
+        mods.Enabled = !value && modListAvailable && !legacySession;
+        launch.Enabled = !value && !legacySession;
+        prepare.Enabled = !value && !legacySession;
+        restore.Enabled = !value && hasBackup && !legacySession;
     }
 
     private void UpdateModCount() => modCount.Text = $"Mods   {mods.Items.Cast<ModItem>().Count(item => item.Entry.Enabled)} / {mods.Items.Count} enabled";
@@ -296,7 +277,6 @@ internal sealed class LauncherWindow : Form
         Close();
     }
 
-    private static Label ValueLabel() => new() { AutoSize = true, Text = "Checking…", Margin = new Padding(0, 3, 0, 8) };
     private static ThemeButton ActionButton(string text, string accessible) => new()
         {
             Text = text, AutoSize = true, MinimumSize = new Size(80, 36),
@@ -392,14 +372,6 @@ internal sealed class LauncherWindow : Form
                 : new(Color.FromArgb(248, 249, 252), Color.White, Color.FromArgb(30, 34, 42),
                     Color.FromArgb(88, 94, 104), Color.FromArgb(142, 150, 164), Color.FromArgb(231, 235, 242), Color.FromArgb(213, 220, 232));
         }
-    }
-
-    private void AddStatus(TableLayoutPanel panel, int row, string name, Label value)
-    {
-        var label = new Label { Text = name, AutoSize = true, Margin = new Padding(0, 3, 0, 8) };
-        mutedLabels.Add(label);
-        panel.Controls.Add(label, 0, row);
-        panel.Controls.Add(value, 1, row);
     }
 
     private sealed record ModItem(ModEntry Entry)

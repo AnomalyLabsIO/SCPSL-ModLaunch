@@ -17,10 +17,15 @@
     <EmbeddedResource Include="Assets/modlaunch.ico" LogicalName="SCPSL.ModLaunch.Icon.ico" />
     <ProjectReference Include="../SCPSL.ModLaunch.Core/SCPSL.ModLaunch.Core.csproj" />
     <EmbeddedResource Include="$(AdapterBundlePath)" LogicalName="adapter-bundled.zip" Condition="'$(AdapterBundlePath)' != '' and Exists('$(AdapterBundlePath)')" />
+    <EmbeddedResource Include="$(ModPatchBundlePath)" LogicalName="SCPSL.ModPatch.dotnet6.0.zip" Condition="'$(ModPatchBundlePath)' != '' and Exists('$(ModPatchBundlePath)')" />
+    <EmbeddedResource Include="$(MelonLoaderBundlePath)" LogicalName="MelonLoader-0.7.3.x64.zip" Condition="'$(MelonLoaderBundlePath)' != '' and Exists('$(MelonLoaderBundlePath)')" />
+    <EmbeddedResource Include="$(MelonLoaderSchemaPath)" LogicalName="MelonLoader-0.7.3.unity-6000.4.11f1.dll" Condition="'$(MelonLoaderSchemaPath)' != '' and Exists('$(MelonLoaderSchemaPath)')" />
     <EmbeddedResource Include="$(NativeBootstrapBundlePath)" LogicalName="native-bootstrap-pr13.zip" Condition="'$(NativeBootstrapBundlePath)' != '' and Exists('$(NativeBootstrapBundlePath)')" />
     <EmbeddedResource Include="../../vendor/native-bootstrap-pr13/provenance.json" LogicalName="native-bootstrap-pr13.provenance.json" />
   </ItemGroup>
-  <Target Name="RequireNativeBootstrapForPublish" BeforeTargets="PrepareForPublish">
+  <Target Name="RequireToolsForPublish" BeforeTargets="PrepareForPublish">
+    <Error Condition="'$(MelonLoaderSchemaPath)' == '' or !Exists('$(MelonLoaderSchemaPath)')" Text="Publish through scripts/package.ps1 with the MelonLoader PlayerSettings mapping." />
     <Error Condition="'$(NativeBootstrapBundlePath)' == '' or !Exists('$(NativeBootstrapBundlePath)')" Text="Publish through scripts/package.ps1 with the qualified native bootstrap bundle." />
+    <Error Condition="!Exists('$(AdapterBundlePath)') or !Exists('$(ModPatchBundlePath)') or !Exists('$(MelonLoaderBundlePath)')" Text="Publish through scripts/package.ps1 with the headless companion, ModPatch, and MelonLoader packages." />
   </Target>
 </Project>

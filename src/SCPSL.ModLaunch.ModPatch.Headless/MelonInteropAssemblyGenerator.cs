@@ -27,7 +27,8 @@ public static class MelonInteropAssemblyGenerator
         string metadataPath,
         string unityVersion,
         int metadataHeaderVersionForParser,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool useStockGenerator = false)
     {
         string generatorDir = Path.Combine(gameDir, "MelonLoader", "Dependencies", "Il2CppAssemblyGenerator");
         string net6Dir = Path.Combine(gameDir, "MelonLoader", "net6");
@@ -45,7 +46,7 @@ public static class MelonInteropAssemblyGenerator
             throw new InvalidDataException($"MelonLoader net6 directory not found at {net6Dir}.");
 
         string unityDependencyVersion = ToUnityDependencyVersion(unityVersion);
-        EnsureCpp2IlPackages(generatorDir, cpp2IlPath, unityDependencyVersion, ct);
+        EnsureCpp2IlPackages(generatorDir, cpp2IlPath, unityDependencyVersion, ct, useStockGenerator);
 
         Directory.CreateDirectory(generatorDir);
         string tempDir = Path.Combine(generatorDir, "ModLaunchTemp");
@@ -74,8 +75,8 @@ public static class MelonInteropAssemblyGenerator
             Console.WriteLine($"  Cpp2IL generated {dummyAssemblyCount} dummy assembly file(s).");
 
             Console.WriteLine("  Running Il2CppInterop generator...");
-            RunIl2CppInteropGenerator(gameDir, net6Dir, cpp2IlOutputDir, interopOutputDir, gameAssemblyPath);
-            int validatedAssemblies = GeneratedAssemblyValidation.ValidateDirectory(interopOutputDir);
+            int validatedAssemblies = GenerateValidatedInterop(interopOutputDir, unityDependencyVersion, useStockGenerator,
+                useStock => RunIl2CppInteropGenerator(gameDir, net6Dir, cpp2IlOutputDir, interopOutputDir, gameAssemblyPath, useStock));
             Console.WriteLine($"  Validated {validatedAssemblies} interop assemblies for duplicate types and invalid nesting.");
 
             string[] generatedFiles = Directory.GetFiles(interopOutputDir, "*", SearchOption.TopDirectoryOnly);
@@ -104,25 +105,53 @@ public static class MelonInteropAssemblyGenerator
         }
     }
 
-    private static void EnsureCpp2IlPackages(string generatorDir, string cpp2IlPath, string unityDependencyVersion, CancellationToken ct)
+    internal static int GenerateValidatedInterop(string outputDirectory, string unityVersion, bool useStockGenerator, Action<bool> generate)
+    {
+        generate(useStockGenerator);
+        try
+        {
+            return GeneratedAssemblyValidation.ValidateDirectory(outputDirectory);
+        }
+        catch (InvalidDataException ex) when (useStockGenerator && NeedsUnity64Compatibility(unityVersion, ex))
+        {
+            // Unity 6.4 exposes an unstripping bug in MelonLoader 0.7.3's generator.
+            Console.WriteLine($"  {ex.Message} Retrying generation with the packaged Il2CppInterop fix.");
+            CleanDirectory(outputDirectory);
+            generate(false);
+            return GeneratedAssemblyValidation.ValidateDirectory(outputDirectory);
+        }
+    }
+
+    private static bool NeedsUnity64Compatibility(string unityVersion, InvalidDataException error) =>
+        Version.TryParse(unityVersion, out var version) && version >= new Version(6000, 4) &&
+        (error.Message.Contains(GeneratedAssemblyValidation.DuplicateTypeMessage, StringComparison.Ordinal) ||
+         error.Message.Contains(GeneratedAssemblyValidation.InvalidNestingMessage, StringComparison.Ordinal));
+
+    private static void EnsureCpp2IlPackages(string generatorDir, string cpp2IlPath, string unityDependencyVersion, CancellationToken ct, bool useStockGenerator)
     {
         string cpp2IlDir = Path.GetDirectoryName(cpp2IlPath)!;
         Directory.CreateDirectory(cpp2IlDir);
 
         string cpp2IlUrl = $"https://github.com/SamboyCoding/Cpp2IL/releases/download/{Cpp2IlVersion}/Cpp2IL-{Cpp2IlVersion}-Windows.exe";
-        EnsureDownloadedFile("Cpp2IL", cpp2IlUrl, cpp2IlPath, ct, "663fb432433b4371fd1ee0ebc321a8fff2a9aac5ac4230c843f9e03ddee4e04c");
+        if (!useStockGenerator || !File.Exists(cpp2IlPath))
+            EnsureDownloadedFile("Cpp2IL", cpp2IlUrl, cpp2IlPath, ct, "663fb432433b4371fd1ee0ebc321a8fff2a9aac5ac4230c843f9e03ddee4e04c");
 
         string pluginDir = Path.Combine(cpp2IlDir, "Plugins");
         Directory.CreateDirectory(pluginDir);
         string pluginName = "Cpp2IL.Plugin.StrippedCodeRegSupport.dll";
         string pluginUrl = $"https://github.com/SamboyCoding/Cpp2IL/releases/download/{Cpp2IlVersion}/{pluginName}";
-        EnsureDownloadedFile("Cpp2IL StrippedCodeRegSupport plugin", pluginUrl, Path.Combine(pluginDir, pluginName), ct, "2cc4f8c66541f18b4daed5410149ee7859c3190454d30bda5ccd0895d2989ee6");
+        string plugin = Path.Combine(pluginDir, pluginName);
+        if (!useStockGenerator || !File.Exists(plugin))
+            EnsureDownloadedFile("Cpp2IL StrippedCodeRegSupport plugin", pluginUrl, plugin, ct, "2cc4f8c66541f18b4daed5410149ee7859c3190454d30bda5ccd0895d2989ee6");
 
         string unityDependenciesDir = Path.Combine(generatorDir, "UnityDependencies");
+        if (useStockGenerator && Directory.Exists(unityDependenciesDir) &&
+            Directory.EnumerateFiles(unityDependenciesDir, "*.dll").Any()) return;
         string zipPath = Path.Combine(generatorDir, $"UnityDependencies_{unityDependencyVersion}.zip");
         string unityUrl = $"https://github.com/LavaGang/MelonLoader.UnityDependencies/releases/download/{unityDependencyVersion}/Managed.zip";
-        EnsureDownloadedFile("Unity dependencies", unityUrl, zipPath, ct,
-            ToolDownloads.PublishedDigest("LavaGang/MelonLoader.UnityDependencies", unityDependencyVersion, "Managed.zip", ct));
+        string? unityHash = useStockGenerator && ToolDownloads.IsCached(unityUrl) ? null :
+            ToolDownloads.PublishedDigest("LavaGang/MelonLoader.UnityDependencies", unityDependencyVersion, "Managed.zip", ct);
+        EnsureDownloadedFile("Unity dependencies", unityUrl, zipPath, ct, unityHash);
 
         if (Directory.Exists(unityDependenciesDir))
             Directory.Delete(unityDependenciesDir, recursive: true);
@@ -279,7 +308,8 @@ public static class MelonInteropAssemblyGenerator
         string net6Dir,
         string cpp2IlOutputDir,
         string interopOutputDir,
-        string gameAssemblyPath)
+        string gameAssemblyPath,
+        bool useStockGenerator)
     {
         var alc = new AssemblyLoadContext($"SCPSL.ModLaunch.MelonInterop.{Guid.NewGuid():N}", isCollectible: true);
         alc.Resolving += (_, name) =>
@@ -295,7 +325,9 @@ public static class MelonInteropAssemblyGenerator
             LoadIfExists(alc, Path.Combine(net6Dir, "AsmResolver.PE.dll"));
             LoadIfExists(alc, Path.Combine(net6Dir, "AsmResolver.PE.File.dll"));
             LoadIfExists(alc, Path.Combine(net6Dir, "Il2CppInterop.Common.dll"));
-            Assembly generatorAssembly = BundledInteropGenerator.Load(alc);
+            Assembly generatorAssembly = useStockGenerator
+                ? alc.LoadFromAssemblyPath(Path.Combine(net6Dir, "Il2CppInterop.Generator.dll"))
+                : BundledInteropGenerator.Load(alc);
 
             Type moduleDefinitionType = asmResolverDotNet.GetType("AsmResolver.DotNet.ModuleDefinition")
                 ?? throw new InvalidDataException("AsmResolver.ModuleDefinition type not found.");
