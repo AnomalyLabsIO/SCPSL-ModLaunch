@@ -10,10 +10,15 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'modpatch-package.ps1')
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$bootstrapProject = Join-Path (Split-Path -Parent $projectRoot) 'SCPSL.Bootstrap/SCPSL.ML.Bootstrap/SCPSL.ML.Bootstrap.csproj'
+if (-not (Test-Path -LiteralPath $bootstrapProject -PathType Leaf)) {
+    throw "Bootstrap project not found at '$bootstrapProject'. Place SCPSL.Bootstrap next to the ModLaunch checkout."
+}
 $artifactRoot = Join-Path $projectRoot 'artifacts'
 $stageRoot = Join-Path $artifactRoot ('staging/' + [guid]::NewGuid().ToString('N'))
 $adapterStage = Join-Path $stageRoot 'adapter'
 $pluginStage = Join-Path $stageRoot 'plugin'
+$pluginIntermediate = Join-Path $stageRoot 'plugin-obj'
 $launcherStage = Join-Path $stageRoot 'launcher'
 $releaseStage = Join-Path $stageRoot 'release'
 $releaseRoot = Join-Path $artifactRoot 'release'
@@ -79,7 +84,8 @@ try {
     $modPatchArchive = $modPatchPackage.ArchivePath
     $modPatchStage = Join-Path $stageRoot 'ModPatch'
     [IO.Compression.ZipFile]::ExtractToDirectory($modPatchArchive, $modPatchStage)
-    Invoke-DotNet @('build', 'SCPSL.Bootstrap/SCPSL.ML.Bootstrap/SCPSL.ML.Bootstrap.csproj', '-c', $Configuration, '-o', $pluginStage)
+    Invoke-DotNet @('build', $bootstrapProject, '-c', $Configuration, '-o', $pluginStage,
+        "-p:ModLaunchRoot=$projectRoot", "-p:BaseIntermediateOutputPath=$pluginIntermediate/")
     $pluginPath = Join-Path $pluginStage 'SCPSL.ML.Bootstrap.dll'
     if (-not (Test-Path -LiteralPath $pluginPath -PathType Leaf)) { throw 'The SCP:SL MelonLoader plugin was not built.' }
     $uniqueBundle = Join-Path $stageRoot 'adapter-bundled.zip'

@@ -16,6 +16,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: SCPSL-ModLaunch
+      - uses: actions/checkout@v4
+        with:
+          repository: AnomalyLabsIO/SCPSL-Bootstrap
+          ref: ${{ vars.SCPSL_BOOTSTRAP_REF }}
+          path: SCPSL.Bootstrap
+          persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
@@ -23,6 +31,7 @@ jobs:
             8.0.x
       - name: Tests and framework-dependent packages
         shell: pwsh
+        working-directory: SCPSL-ModLaunch
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
@@ -34,7 +43,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: modlaunch-win-x64
-          path: artifacts/release/
+          path: SCPSL-ModLaunch/artifacts/release/
           if-no-files-found: error
 
   portable-core-tests:
