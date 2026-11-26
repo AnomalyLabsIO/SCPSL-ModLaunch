@@ -7,14 +7,13 @@ internal static class Program
 {
     public static async Task<int> Main(string[] args)
     {
-        if (args.FirstOrDefault() is "patch-live" or "generate-interop")
-            return await RunPersistentActionAsync(args);
+        if (args.FirstOrDefault() == "patch-live")
+            return await RunPatchLiveAsync(args);
         var result = new PatchResult();
         string? resultPath = null;
         try
         {
             var options = ParseArguments(args);
-            bool skipMelonLoader = options.GetValueOrDefault("--skip-melonloader") == "true";
             string staging = Path.GetFullPath(Required(options, "--game-dir"));
             string patchPath = Path.GetFullPath(Required(options, "--patch-info"));
             resultPath = Path.GetFullPath(Required(options, "--result"));
@@ -34,12 +33,6 @@ internal static class Program
             string bundlePath = Path.Combine(staging, GameFileContract.BundleVersionPath);
             Console.WriteLine($"ModPatch Unity bundle version: {game.BundleVersion.Before} -> {game.BundleVersion.After} ({game.BundleVersion.Status}).");
 
-            if (game.MetadataNormalizedForParser && !skipMelonLoader)
-            {
-                Console.WriteLine("Runtime metadata requires a parser-only normalization; generating compatible MelonLoader assemblies.");
-                result.InteropGenerated = MelonInteropAssemblyGenerator.TryGenerate(staging,
-                    Path.Combine(staging, "GameAssembly.dll"), metadataPath, game.UnityVersion, game.MetadataVersion, CancellationToken.None);
-            }
             if (!ToolDownloads.Hash(metadataPath).Equals(originalMetadataHash, StringComparison.Ordinal))
                 throw new InvalidDataException("Runtime metadata changed unexpectedly; staging is invalid.");
             result.Files.Add(new PreparedFile("SCPSL.exe", ToolDownloads.Hash(Path.Combine(staging, "SCPSL.exe"))));
@@ -68,58 +61,41 @@ internal static class Program
         }
     }
 
-    private static async Task<int> RunPersistentActionAsync(string[] args)
+    private static async Task<int> RunPatchLiveAsync(string[] args)
     {
         try
         {
-            bool patch = args[0] == "patch-live";
-            string[] keys = patch
-                ? ["--game-dir", "--tool-dir", "--patch-revision", "--cache-dir", "--result", "--modpatch-version",
-                    "--patch-info-sha256", "--original-metadata"]
-                : ["--game-dir", "--runtime-dir", "--unity-version", "--metadata-version", "--cache-dir"];
+            string[] keys = ["--game-dir", "--tool-dir", "--patch-revision", "--cache-dir", "--result", "--modpatch-version",
+                "--patch-info-sha256", "--original-metadata"];
             var options = ParseOptions(args, keys);
             string root = Path.GetFullPath(Required(options, "--game-dir"));
             ToolDownloads.CacheDirectory = Path.GetFullPath(Required(options, "--cache-dir"));
             ToolDownloads.PreserveLegacyCache = true;
-            const string metadata = SessionTransaction.RuntimeMetadataPath;
-            if (patch)
+            using var worker = File.Open(FileOps.SafePath(root, ".modlaunch/patch-worker.lock"),
+                FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            foreach (string relative in GameFileBackup.PatchPaths.Append("UnityPlayer.dll"))
+                RequireRegularFile(root, relative);
+            string tools = Path.GetFullPath(Required(options, "--tool-dir"));
+            string receipt = Path.GetFullPath(Required(options, "--result"));
+            string originalMetadata = Path.GetFullPath(Required(options, "--original-metadata"));
+            string originalRelative = Path.GetRelativePath(root, originalMetadata);
+            if (!originalRelative.Replace('\\', '/').StartsWith(".modlaunch/", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The original metadata must be inside the ModLaunch backup workspace.");
+            RequireRegularFile(root, originalRelative);
+            var live = new ForkPatchEngine.LivePatch(tools, receipt, Required(options, "--modpatch-version"),
+                Required(options, "--patch-info-sha256"), originalMetadata);
+            var game = await ForkPatchEngine.PrepareAsync(root, FileOps.SafePath(tools, ModPatchBundle.Manifest),
+                Required(options, "--patch-revision"), live);
+            FileOps.WriteJson(receipt, new PatchResult
             {
-                using var worker = File.Open(FileOps.SafePath(root, ".modlaunch/patch-worker.lock"),
-                    FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-                foreach (string relative in GameFileBackup.PatchPaths.Append("UnityPlayer.dll"))
-                    RequireRegularFile(root, relative);
-                string tools = Path.GetFullPath(Required(options, "--tool-dir"));
-                string receipt = Path.GetFullPath(Required(options, "--result"));
-                string originalMetadata = Path.GetFullPath(Required(options, "--original-metadata"));
-                string originalRelative = Path.GetRelativePath(root, originalMetadata);
-                if (!originalRelative.Replace('\\', '/').StartsWith(".modlaunch/", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("The original metadata must be inside the ModLaunch backup workspace.");
-                RequireRegularFile(root, originalRelative);
-                var live = new ForkPatchEngine.LivePatch(tools, receipt, Required(options, "--modpatch-version"),
-                    Required(options, "--patch-info-sha256"), originalMetadata);
-                var game = await ForkPatchEngine.PrepareAsync(root, FileOps.SafePath(tools, ModPatchBundle.Manifest),
-                    Required(options, "--patch-revision"), live);
-                FileOps.WriteJson(receipt, new PatchResult
-                {
-                    GameVersion = game.GameVersion.ToString(),
-                    UnityVersion = game.UnityVersion,
-                    MetadataVersion = game.MetadataVersion,
-                    Patches = game.Patches.ToList(),
-                    BundleVersion = game.BundleVersion,
-                    Files = GameFileBackup.PatchPaths.Select(path => new PreparedFile(path, game.VerifiedFiles[path])).ToList()
-                });
-                File.Delete(receipt + ".engine.json");
-            }
-            else
-            {
-                RequireRegularFile(root, "GameAssembly.dll");
-                RequireRegularFile(root, metadata);
-                if (!int.TryParse(Required(options, "--metadata-version"), out int version) || version <= 0)
-                    throw new ArgumentException("Invalid profile metadata version.");
-                MelonInteropAssemblyGenerator.TryGenerate(Path.GetFullPath(Required(options, "--runtime-dir")),
-                    FileOps.SafePath(root, "GameAssembly.dll"), FileOps.SafePath(root, metadata), Required(options, "--unity-version"),
-                    version, CancellationToken.None, useStockGenerator: true);
-            }
+                GameVersion = game.GameVersion.ToString(),
+                UnityVersion = game.UnityVersion,
+                MetadataVersion = game.MetadataVersion,
+                Patches = game.Patches.ToList(),
+                BundleVersion = game.BundleVersion,
+                Files = GameFileBackup.PatchPaths.Select(path => new PreparedFile(path, game.VerifiedFiles[path])).ToList()
+            });
+            File.Delete(receipt + ".engine.json");
             return 0;
         }
         catch (Exception ex)

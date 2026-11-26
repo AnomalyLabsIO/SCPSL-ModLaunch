@@ -410,7 +410,7 @@ public sealed class ForkPatchEngineTests
             case "unexpected-build-type":
                 patches.Add(JsonNode.Parse("""
                     {"method":"Fixture$$Version","writes":[{"source":"buildTypeOverride","fileOffset":32,
-                    "beforeHex":"01","afterHex":"00","verified":true}]}
+                    "beforeHex":"01","afterHex":"00"}]}
                     """));
                 break;
         }
@@ -573,20 +573,6 @@ public sealed class ForkPatchEngineTests
             case "bundle-unchanged-applied": fixture.Game.Write(GameFileContract.BundleVersionPath, fixture.Game.Originals[GameFileContract.BundleVersionPath]); break;
         }
         Assert.Throws<InvalidDataException>(() => fixture.Validate());
-    }
-
-    [Fact]
-    public void MetadataNormalizationOnlyChangesParserClone()
-    {
-        byte[] bytes = new byte[264];
-        BitConverter.GetBytes(0xFAB11BAFu).CopyTo(bytes, 0);
-        BitConverter.GetBytes(23).CopyTo(bytes, 4);
-        BitConverter.GetBytes(264).CopyTo(bytes, 8);
-        BitConverter.GetBytes(92).CopyTo(bytes, 164);
-        var parser = MetadataHeaderNormalizer.NormalizeBytesForParser(bytes);
-        Assert.NotSame(bytes, parser);
-        Assert.Equal(24, BitConverter.ToInt32(parser, 4));
-        Assert.Equal(23, BitConverter.ToInt32(bytes, 4));
     }
 
     private static string CreateBundle(string parent, string manifest = Manifest)

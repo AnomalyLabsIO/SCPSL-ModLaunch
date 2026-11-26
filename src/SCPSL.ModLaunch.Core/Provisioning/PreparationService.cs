@@ -73,8 +73,6 @@ public sealed class PreparationService
         {
             using (StartupPhase.Start(_log, "adapter resolution"))
             {
-                // Published adapters can predate the option which suppresses interop generation.
-                // The packaged adapter and this launcher always support the same preparation modes.
                 adapter = skipMelonLoader || !checkForUpdates
                     ? FindBundledAdapter(cacheDirectory) ?? throw new InvalidDataException("This preparation requires the packaged headless adapter. Use a complete SCPSL-ModLaunch release package.")
                     : await ResolveAdapterAsync(cacheDirectory, settings.AdapterRepository, ct);
@@ -128,7 +126,7 @@ public sealed class PreparationService
                                 verification: verification))
                         {
                             manifest.Session.DotnetRoot = hostRuntime.DotnetRoot;
-                            _log("Reusing verified prepared files; no patching or assembly regeneration is needed.");
+                            _log("Reusing verified prepared files.");
                             return manifest.Session;
                         }
                     }
@@ -175,12 +173,12 @@ public sealed class PreparationService
             }
         }
         var reportPath = Path.Combine(work, CacheLayout.PatchResults);
-        var adapterArguments = new List<string>
-        {
+        string[] adapterArguments =
+        [
             "prepare", "--game-dir", stage, "--patch-info", resources.Path, "--result", reportPath,
-            "--patch-revision", resources.Revision, "--cache-dir", ArtifactCache.SafePath(cacheDirectory, "downloads")
-        };
-        if (skipMelonLoader) adapterArguments.AddRange(["--skip-melonloader", "true"]);
+            "--patch-revision", resources.Revision, "--cache-dir", ArtifactCache.SafePath(cacheDirectory, "downloads"),
+            "--skip-melonloader", "true"
+        ];
         _log("Running the headless ModPatch adapter against staged copies...");
         using (StartupPhase.Start(_log, "headless patch preparation"))
             await ToolRunner.RunAsync(adapter,
@@ -202,7 +200,6 @@ public sealed class PreparationService
         {
             using (StartupPhase.Start(_log, "persistent runtime installation"))
             {
-                MelonGeneratorStartup.DisableRemoteLookup(ArtifactCache.SafePath(stage, MelonGeneratorStartup.RelativePath));
                 foreach (var path in Directory.EnumerateFiles(Path.Combine(stage, "MelonLoader"), "*", SearchOption.AllDirectories))
                 {
                     var relative = Relative(stage, path);
@@ -216,8 +213,7 @@ public sealed class PreparationService
             }
         }
 
-        // The published preparation contains only patched game payloads. Generated assemblies
-        // and downloads now live in the single owned game-root MelonLoader directory.
+        // The preparation contains only patched game payloads. MelonLoader uses the game-root runtime.
         string publication = Path.Combine(work, "ready");
         string payloads = publication;
         Directory.CreateDirectory(payloads);

@@ -8,7 +8,7 @@ This archive contains the unchanged Generator and Common source files, project f
 
 The fixed Generator is built with the 1.5.1.0 assembly identity for MelonLoader 0.7.3's bundled Common dependency. FileVersion is 1.5.3.0 and InformationalVersion includes the exact upstream source commit. This metadata-only identity adjustment is passed on the build command line in Build.ps1; no upstream source is patched.
 
-Build tested with .NET SDK 10.0.404, target netstandard2.1, Release. Run ./Build.ps1 from the archive root. NuGet restore uses the versions pinned in the upstream project files. The build output is source/bin/Il2CppInterop.Generator/netstandard2.1/Il2CppInterop.Generator.dll. Only that DLL is intended to be used by ModLaunch's isolated generation AssemblyLoadContext; do not replace runtime Common or Runtime DLLs.
+Build tested with .NET SDK 10.0.404, target netstandard2.1, Release. Run ./Build.ps1 from the archive root. NuGet restore uses the versions pinned in the upstream project files. The build output is source/bin/Il2CppInterop.Generator/netstandard2.1/Il2CppInterop.Generator.dll. The standalone SCPSL.BIE.Bootstrap patcher embeds this DLL and uses the Common and Runtime DLLs supplied by BepInEx.
 
 Common compatibility: the Il2CppInterop.Common Git tree is exactly 15c18298f477c93c0af3cb948285e4a8ff2206a1 in both bundled f03c8f4ae507d47ea814f3d11d1ec6b0391c1576 and fixed 455c42a6f35fd272c2ab3023208defa593fb1d70. Generator project/dependency versions are unchanged. The comparison has 10 commits, and Generator changes are limited to Pass79UnstripTypes, Pass50GenerateMethods, and ILGeneratorEx (two small ref-value-type fixes).
 

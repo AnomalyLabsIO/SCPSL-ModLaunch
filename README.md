@@ -1,6 +1,6 @@
 # SCPSL-ModLaunch
 
-A Windows launcher that installs mods for **SCP: Secret Laboratory** using SCPSL-ModPatch and MelonLoader 0.7.4 alpha. The launcher stays beside `SCPSL.exe`. The game stays modded after exit until you choose **Restore originals**.
+A Windows launcher that installs mods for **SCP: Secret Laboratory** using SCPSL-ModPatch and MelonLoader 0.7.4 alpha.
 
 Modded clients disable central authentication and the external anti-cheat. Patched clients can use the `host` command or connect to servers with `online_mode` disabled.
 
@@ -8,19 +8,13 @@ Modded clients disable central authentication and the external anti-cheat. Patch
 
 1. Install the Windows x64 .NET 6 Desktop Runtime, version 6.0.36 or later in the 6.0 series.
 2. Download `SCPSL-ModLaunch.exe` and put it beside `SCPSL.exe`. [Releases](https://github.com/AnomalyLabsIO/SCPSL-ModLaunch/releases)
-3. Select **Launch** to back up and patch the game, install the loader and start SCP:SL. MelonLoader generates interop assemblies during game startup and may download dependencies on its first run. **Patch** backs up and patches the ModPatch inputs and exits. A later **Launch** finishes installing the loader.
+3. Select **Launch** to back up and patch the game, install the loader and start SCP:SL.
 
-**Restore originals** verifies the retained backup and restores the managed files, including the `winhttp.dll` proxy path. It asks before overwriting a file whose contents differ from both the backup and the recorded modded state. An unattended CLI reports those paths and exits. MelonLoader, settings and user mods stay installed. The backup mirrors the original paths under `.modlaunch/backup`.
+**Restore originals** verifies the retained backup and restores the managed files.
 
-**Launch** automatically upgrades a verified persistent MelonLoader 0.7.3 installation. If an older staged launcher left an active session, use that launcher's **Restore** action before switching.
+When **Check for updates** is enabled, the launcher checks if there are newer versions of ModLaunch, ModPatch, or MelonLoader. If a newer version is available, it downloads and installs it before starting the game.
 
-**Check for updates** defaults to on and is saved per game directory. When enabled, the launcher checks the ModPatch engine and definition independently. A newer upstream version requires confirmation if it would overwrite locally edited files under `.modlaunch/tools`. The launcher checks for its own update after the game exits. Both update preferences allow downloads for missing generator dependencies.
-
-The launcher checks the PE patch record in `GameAssembly.dll` before starting the game. A changed ModPatch version or definition restores the saved originals and reapplies the patch. If the installed engine cannot write the record, the launcher uses a compatible update when available, or installs its bundled engine. Existing patch definitions are kept during engine replacement.
-
-The EXE embeds the local ModPatch beta compatibility export and the original MelonLoader `0.7.4.2673` CI archive for Windows x64. **Launch** installs `Plugins/SCPSL.ML.Bootstrap.dll`. The plugin supplies the game version for mod compatibility when the loader cannot read Unity `6000.4.11f1` PlayerSettings. During shutdown it restores UnityPlayer's `CloseHandle` import when it identifies the bundled alpha's console hook.
-
-The [SCPSL.Bootstrap solution](SCPSL.Bootstrap/README.md) builds the MelonLoader plugin and a standalone BepInEx interop patcher.
+> You can add SCPSL-ModLaunch.exe to your Steam library as a non-Steam game to start the game with mods from Steam.
 
 ## Adding mods
 
@@ -59,9 +53,8 @@ Join the community on [Discord](https://discord.gg/HVpmehSGBY).
 
 ## Used libraries/programs:
 
-1. [SCPSL-ModPatch](https://github.com/AnomalyLabsIO/SCPSL-ModPatch) for game patching, based on the [original by hopperlopip / LostFire](https://github.com/hopperlopip/SCPSL-ModPatch).
+1. [SCPSL-ModPatch](https://github.com/AnomalyLabsIO/SCPSL-ModPatch) for game patching.
 2. [MelonLoader](https://github.com/LavaGang/MelonLoader) for loading mods.
-3. [Il2CppDumper](https://github.com/Perfare/Il2CppDumper), [Cpp2IL](https://github.com/SamboyCoding/Cpp2IL), and [Il2CppInterop](https://github.com/BepInEx/Il2CppInterop) for preparing game assemblies.
-4. [Tomlet](https://github.com/SamboyCoding/Tomlet) for MelonLoader configuration support.
+3. [Tomlet](https://github.com/SamboyCoding/Tomlet) for MelonLoader configuration support.
 
 See [third-party notices](THIRD_PARTY_NOTICES.md) for component licenses and source details. SCPSL-ModLaunch is licensed under [GPL-3.0-or-later](LICENSE) and is not affiliated with Northwood Studios or MelonLoader.

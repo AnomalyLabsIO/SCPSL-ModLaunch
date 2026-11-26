@@ -102,9 +102,7 @@ internal static class Program
 
                 var settings = ModLaunchSettings.Load(root);
                 bool checkForUpdates = arguments.CheckForUpdates ?? settings.CheckForUpdates;
-                bool migrateMelonSetting = settings.MelonLoaderVersion == "0.7.3";
-                if (!arguments.Patch && !migrateMelonSetting && settings.MelonLoaderVersion != PersistentTools.MelonVersion)
-                    throw new InvalidDataException($"Set melonLoaderVersion to {PersistentTools.MelonVersion} in .modlaunch/settings.json.");
+                bool migrateMelonSetting = settings.MelonLoaderVersion != PersistentTools.MelonVersion;
                 using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
                 http.DefaultRequestHeaders.UserAgent.ParseAdd("SCPSL-ModLaunch/" + launcherVersion.ToString(3));
                 http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");

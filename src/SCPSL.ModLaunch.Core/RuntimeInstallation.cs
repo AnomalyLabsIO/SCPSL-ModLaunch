@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Tomlet;
@@ -32,13 +33,18 @@ public static class RuntimeInstallation
 
     internal static void Preflight(string root, IReadOnlySet<string> allowedProxyPaths)
     {
-        CheckConflicts(root, false, allowedProxyPaths);
+        CheckConflicts(root, false, allowedProxyPaths, adoptMelonLoader: true);
+        if (File.Exists(FileOps.SafePath(root, "MelonLoader")))
+            throw new InvalidDataException("A file occupies the MelonLoader runtime directory.");
         var owner = ReadOwnership(root);
         if (owner.SchemaVersion != AlphaOwnershipSchema)
-            _ = PrepareLegacyGenerationUpgrade(root, owner);
+        {
+            _ = LegacyGeneratedPaths(root).ToArray();
+            _ = PrepareLegacyGeneratorConfig(root);
+        }
     }
 
-    private static void CheckConflicts(string root, bool skipMelonLoader, IReadOnlySet<string>? allowedProxyPaths)
+    private static void CheckConflicts(string root, bool skipMelonLoader, IReadOnlySet<string>? allowedProxyPaths, bool adoptMelonLoader = false)
     {
         foreach (string proxy in ProxyNames)
         {
@@ -49,7 +55,7 @@ public static class RuntimeInstallation
         }
         if (Directory.Exists(FileOps.SafePath(root, "BepInEx"))) throw new InvalidDataException("An existing BepInEx installation conflicts with SCPSL-ModLaunch.");
         string marker = FileOps.SafePath(root, ".modlaunch/runtime-owner.json");
-        if (!skipMelonLoader && Directory.Exists(FileOps.SafePath(root, "MelonLoader")) && !File.Exists(marker))
+        if (!skipMelonLoader && !adoptMelonLoader && Directory.Exists(FileOps.SafePath(root, "MelonLoader")) && !File.Exists(marker))
             throw new InvalidDataException("An existing MelonLoader installation is not owned by SCPSL-ModLaunch. Remove its runtime before using this tool; preserve your user folders.");
     }
 
@@ -81,16 +87,6 @@ public static class RuntimeInstallation
         foreach (string folder in new[] { "Mods", "Plugins", "UserData", "UserLibs" }) Directory.CreateDirectory(FileOps.SafePath(root, folder));
     }
 
-    public static void DisableGeneratorRemoteLookup(string root, Action<string>? log = null)
-    {
-        // Preparations and retained sessions created by older launchers still own the stock DLL.
-        string relativePath = MelonGeneratorStartup.RelativePath;
-        if (!ReadOwnership(root).OwnedPaths.Contains(relativePath, StringComparer.OrdinalIgnoreCase))
-            throw new InvalidDataException("The MelonLoader assembly generator is not owned by ModLaunch. Run ModLaunch Repair.");
-        if (MelonGeneratorStartup.DisableRemoteLookup(RuntimePath(root, relativePath)))
-            log?.Invoke("Disabled the MelonLoader assembly generator's startup metadata lookup.");
-    }
-
     public static void InstallFromStage(string root, string stage, IReadOnlyList<PreparedFile> files, string fingerprint, Action<string>? log = null)
         => InstallFromStage(root, stage, files, fingerprint, delegateGeneration: false, log);
 
@@ -103,22 +99,42 @@ public static class RuntimeInstallation
         string marker = FileOps.SafePath(root, ".modlaunch/runtime-owner.json");
         RuntimeOwnership ownership = ReadOwnership(root);
         bool upgradeGenerator = delegateGeneration && ownership.SchemaVersion != AlphaOwnershipSchema;
-        var generatorConfig = upgradeGenerator ? PrepareLegacyGenerationUpgrade(root, ownership) : null;
+        var generatorConfig = upgradeGenerator ? PrepareLegacyGeneratorConfig(root) : null;
+        Dictionary<string, string> generated = upgradeGenerator
+            ? LegacyGeneratedPaths(root).ToDictionary(path => path, path => FileOps.Hash(RuntimePath(root, path)), StringComparer.OrdinalIgnoreCase)
+            : [];
         var previous = ownership.Files.ToDictionary(x => x.RelativePath, StringComparer.OrdinalIgnoreCase);
         var owned = ownership.OwnedPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var incoming = new Dictionary<string, PreparedFile>(StringComparer.OrdinalIgnoreCase);
+        var observed = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        var displaced = new Dictionary<string, string>(generated, StringComparer.OrdinalIgnoreCase);
         foreach (var file in files)
         {
             string target = RuntimePath(root, file.RelativePath);
             if (!incoming.TryAdd(file.RelativePath, file) || !IsHash(file.Sha256)) throw new InvalidDataException("Invalid or duplicate runtime output.");
             if (delegateGeneration && (IsMutable(file.RelativePath) || IsGeneratedAssembly(file.RelativePath)))
                 throw new InvalidDataException($"MelonLoader manages this generated file: {file.RelativePath}");
-            if (File.Exists(target) && !owned.Contains(file.RelativePath)) throw new InvalidDataException($"A runtime output conflicts with an unowned file: {file.RelativePath}");
+            if (delegateGeneration)
+            {
+                string? hash = ObserveRuntimeFile(target);
+                observed.Add(file.RelativePath, hash);
+                if (hash != null && !FileOps.HashEquals(hash, file.Sha256) &&
+                    (!owned.Contains(file.RelativePath) || !previous.TryGetValue(file.RelativePath, out var old) ||
+                        !FileOps.HashEquals(hash, old.Sha256)))
+                    displaced.Add(file.RelativePath, hash);
+            }
+            else if (File.Exists(target) && !owned.Contains(file.RelativePath))
+                throw new InvalidDataException($"A runtime output conflicts with an unowned file: {file.RelativePath}");
             string source = FileOps.SafePath(stage, file.SourcePath ?? file.RelativePath);
             if (!FileOps.HashEquals(FileOps.Hash(source), file.Sha256)) throw new InvalidDataException($"Corrupted prepared runtime: {file.RelativePath}");
         }
         if (delegateGeneration && !RequiredAlphaRuntimePaths.All(incoming.ContainsKey))
             throw new InvalidDataException("The staged MelonLoader runtime is incomplete.");
+
+        if (generatorConfig is { } config)
+            displaced.Add(GeneratorConfig, config.OriginalSha256);
+        foreach (var (relative, hash) in displaced) PreserveRuntimeFile(root, relative, hash, log);
+
         bool sameFingerprint = ownership.Fingerprint == fingerprint;
         // Claim paths before writes, retain old retirement identities, and mark complete only
         // after installation. A partial installation remains dormant and can be repaired.
@@ -135,6 +151,13 @@ public static class RuntimeInstallation
         {
             string target = RuntimePath(root, file.RelativePath);
             string source = FileOps.SafePath(stage, file.SourcePath ?? file.RelativePath);
+            if (delegateGeneration)
+            {
+                RequireRuntimeObservation(target, observed[file.RelativePath]);
+                if (FileOps.HashEquals(observed[file.RelativePath], file.Sha256)) continue;
+                FileOps.CopyVerified(source, target, file.Sha256);
+                continue;
+            }
             if (IsMutable(file.RelativePath) && File.Exists(target))
             {
                 if (!sameFingerprint) MergeGenerationConfig(source, target);
@@ -143,16 +166,20 @@ public static class RuntimeInstallation
             if (File.Exists(target) && FileOps.HashEquals(FileOps.Hash(target), file.Sha256)) continue;
             FileOps.CopyVerified(source, target, file.Sha256);
         }
+        foreach (var (relative, hash) in generated)
+        {
+            string target = RuntimePath(root, relative);
+            RequireRuntimeObservation(target, hash);
+            File.Delete(target);
+        }
         foreach (string stale in owned.Except(incoming.Keys, StringComparer.OrdinalIgnoreCase).ToArray())
         {
             string target = RuntimePath(root, stale);
             if (!delegateGeneration && IsMutable(stale)) continue;
-            if (File.Exists(target) && !IsMutable(stale) && (!delegateGeneration || upgradeGenerator || !IsGeneratedAssembly(stale)))
+            if (File.Exists(target) && !IsMutable(stale) && (!delegateGeneration || !IsGeneratedAssembly(stale)))
             {
                 if (!previous.TryGetValue(stale, out var old) || !IsHash(old.Sha256) || !FileOps.HashEquals(FileOps.Hash(target), old.Sha256))
                 {
-                    if (upgradeGenerator && IsGeneratedAssembly(stale))
-                        throw LegacyGenerationConflict(stale);
                     log?.Invoke($"Preserving changed or unverified retired runtime file: {stale}");
                     continue;
                 }
@@ -164,10 +191,9 @@ public static class RuntimeInstallation
         if (generatorConfig is { } upgrade)
         {
             string configPath = RuntimePath(root, GeneratorConfig);
-            if (!File.Exists(configPath) || !upgrade.Original.AsSpan().SequenceEqual(File.ReadAllBytes(configPath)))
-                throw new IOException("The legacy MelonLoader generator configuration changed during installation. Retry after closing the editor.");
-            if (!upgrade.Original.AsSpan().SequenceEqual(upgrade.Replacement))
-                FileOps.WriteBytes(configPath, upgrade.Replacement);
+            RequireRuntimeObservation(configPath, upgrade.OriginalSha256);
+            if (upgrade.Replacement == null) File.Delete(configPath);
+            else FileOps.WriteBytes(configPath, upgrade.Replacement);
         }
         ownership.SchemaVersion = delegateGeneration ? AlphaOwnershipSchema : 2;
         ownership.Fingerprint = fingerprint;
@@ -203,52 +229,79 @@ public static class RuntimeInstallation
 
     public static bool IsMutable(string path) => path.Equals(GeneratorConfig, StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsGeneratedAssembly(string path) => path.StartsWith(GeneratedAssemblies, StringComparison.OrdinalIgnoreCase);
+    private static bool IsGeneratedAssembly(string path) => path.StartsWith(GeneratedAssemblies, StringComparison.OrdinalIgnoreCase) ||
+        path.Equals(GeneratedAssemblies.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
 
-    private static (byte[] Original, byte[] Replacement)? PrepareLegacyGenerationUpgrade(string root, RuntimeOwnership owner)
+    private static IEnumerable<string> LegacyGeneratedPaths(string root)
     {
-        var owned = owner.OwnedPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var identities = owner.Files.ToDictionary(file => file.RelativePath, StringComparer.OrdinalIgnoreCase);
-        string directory = RuntimePath(root, GeneratedAssemblies.TrimEnd('/'));
-        if (File.Exists(directory)) throw LegacyGenerationConflict(GeneratedAssemblies.TrimEnd('/'));
-        if (Directory.Exists(directory))
-            foreach (string entry in Directory.EnumerateFileSystemEntries(directory))
-            {
-                string relative = GeneratedAssemblies + Path.GetFileName(entry);
-                string path = RuntimePath(root, relative);
-                if (!File.Exists(path) || !owned.Contains(relative) || !identities.TryGetValue(relative, out var file) ||
-                    !FileOps.HashEquals(FileOps.Hash(path), file.Sha256)) throw LegacyGenerationConflict(relative);
-            }
-
-        string configPath = RuntimePath(root, GeneratorConfig);
-        if (!File.Exists(configPath)) return null;
-        byte[] original = File.ReadAllBytes(configPath);
-        using var reader = new StreamReader(new MemoryStream(original, writable: false));
-        var config = new TomlParser().Parse(reader.ReadToEnd());
-        if (!config.TryGetValue(GeneratorSection, out var section)) return null;
-        if (section is not TomlTable generator)
-            throw new InvalidDataException("The legacy MelonLoader assembly generator configuration is invalid.");
-        if (generator.TryGetValue("OldFiles", out var value))
+        string relativeDirectory = GeneratedAssemblies.TrimEnd('/');
+        string directory = RuntimePath(root, relativeDirectory);
+        if (File.Exists(directory)) yield return relativeDirectory;
+        if (!Directory.Exists(directory)) yield break;
+        foreach (string entry in Directory.EnumerateFileSystemEntries(directory))
         {
-            if (value is not TomlArray oldFiles || oldFiles.Count > 2000)
-                throw new InvalidDataException("The legacy MelonLoader generator OldFiles list is invalid.");
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var item in oldFiles.ArrayValues)
-            {
-                if (item is not TomlString name || string.IsNullOrWhiteSpace(name.Value) ||
-                    name.Value.IndexOfAny(new[] { '/', '\\', ':' }) >= 0 || !seen.Add(name.Value))
-                    throw new InvalidDataException("The legacy MelonLoader generator OldFiles list contains an unsafe or duplicate path.");
-                _ = RuntimePath(root, GeneratedAssemblies + name.Value);
-            }
-            generator.PutValue("OldFiles", new TomlArray());
+            string relative = GeneratedAssemblies + Path.GetFileName(entry);
+            if (File.Exists(RuntimePath(root, relative))) yield return relative;
         }
-        generator.PutValue("GameAssemblyHash", new TomlString(""));
-        generator.PutValue("UnityVersion", new TomlString(""));
-        return (original, Encoding.UTF8.GetBytes(config.SerializedValue));
     }
 
-    private static InvalidDataException LegacyGenerationConflict(string relative) =>
-        new($"Legacy MelonLoader generation output is changed or unowned: {relative}. Move it outside the game directory before upgrading.");
+    private sealed record GeneratorConfigUpgrade(string OriginalSha256, byte[]? Replacement);
+
+    private static GeneratorConfigUpgrade? PrepareLegacyGeneratorConfig(string root)
+    {
+        string configPath = RuntimePath(root, GeneratorConfig);
+        if (Directory.Exists(configPath)) throw new InvalidDataException("A directory occupies the MelonLoader generator configuration path.");
+        if (!File.Exists(configPath)) return null;
+        byte[] original = File.ReadAllBytes(configPath);
+        string originalHash = Convert.ToHexString(SHA256.HashData(original));
+        TomlDocument config;
+        try
+        {
+            using var reader = new StreamReader(new MemoryStream(original, writable: false));
+            config = new TomlParser().Parse(reader.ReadToEnd());
+        }
+        catch (Tomlet.Exceptions.TomlException) { return new(originalHash, null); }
+        if (!config.TryGetValue(GeneratorSection, out var section)) return null;
+        if (section is not TomlTable generator)
+        {
+            generator = new TomlTable();
+            config.PutValue(GeneratorSection, generator);
+        }
+        // The old list may contain arbitrary paths and is never consulted during adoption.
+        generator.PutValue("OldFiles", new TomlArray());
+        generator.PutValue("GameAssemblyHash", new TomlString(""));
+        generator.PutValue("UnityVersion", new TomlString(""));
+        byte[] replacement = Encoding.UTF8.GetBytes(config.SerializedValue);
+        return original.AsSpan().SequenceEqual(replacement) ? null : new(originalHash, replacement);
+    }
+
+    private static string? ObserveRuntimeFile(string path)
+    {
+        if (Directory.Exists(path)) throw new InvalidDataException($"A directory occupies the MelonLoader runtime file path: {path}");
+        return File.Exists(path) ? FileOps.Hash(path) : null;
+    }
+
+    private static void RequireRuntimeObservation(string path, string? expected)
+    {
+        if (!FileOps.HashEquals(ObserveRuntimeFile(path), expected))
+            throw new IOException($"A MelonLoader file changed during installation: {path}");
+    }
+
+    internal static void PreserveRuntimeFile(string root, string relative, string expectedHash, Action<string>? log = null)
+    {
+        if (!IsHash(expectedHash)) throw new InvalidDataException("Cannot preserve a runtime file without a SHA-256 hash.");
+        string source = FileOps.SafePath(root, relative);
+        string preserved = FileOps.SafePath(root, $".modlaunch/runtime-history/{expectedHash.ToUpperInvariant()}/{relative}.bak");
+        if (File.Exists(preserved))
+        {
+            if (!FileOps.HashEquals(FileOps.Hash(preserved), expectedHash))
+                throw new InvalidDataException($"The preserved MelonLoader file failed hash verification: {preserved}");
+            return;
+        }
+
+        FileOps.CopyVerified(source, preserved, expectedHash);
+        log?.Invoke($"Preserved existing MelonLoader file {relative} in .modlaunch/runtime-history.");
+    }
 
     /// <summary>Records only the outputs explicitly listed by a completed owned generator run.</summary>
     public static bool CaptureGeneratedFiles(string root, Action<string>? log = null, FileVerificationCache? verification = null)

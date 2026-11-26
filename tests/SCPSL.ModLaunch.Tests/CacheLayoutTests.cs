@@ -58,14 +58,13 @@ public sealed class CacheLayoutTests
         Assert.Equal(previous, File.ReadAllBytes(Path.Combine(game.Root, ".modlaunch", CacheLayout.OriginalFile("unidentified-game-file", hash))));
     }
 
-    [Theory]
-    [InlineData("https://github.com/SamboyCoding/Cpp2IL/releases/download/2022.1.0-pre-release.21/Cpp2IL-2022.1.0-pre-release.21-Windows.exe", "Cpp2IL-2022.1.0-pre-release.21-Windows.exe.download")]
-    [InlineData("https://github.com/SamboyCoding/Cpp2IL/releases/download/2022.1.0-pre-release.21/Cpp2IL.Plugin.StrippedCodeRegSupport.dll", "Cpp2IL-2022.1.0-pre-release.21-StrippedCodeRegSupport.dll.download")]
-    [InlineData("https://github.com/LavaGang/MelonLoader.UnityDependencies/releases/download/6000.0.43f1/Managed.zip", "Unity-6000.0.43f1-managed.zip")]
-    [InlineData("https://raw.githubusercontent.com/AnomalyLabsIO/SCPSL-ModPatch/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/Shared_Files/clean_launchers/6000.0.43f1/SCPSL.exe", "Unity-6000.0.43f1-clean-SCPSL-aaaaaaaaaaaa.exe.download")]
-    public void DownloadsKeepTheirProductVersionAndInactiveFileType(string url, string expected)
+    private const string CleanLauncherUrl = "https://raw.githubusercontent.com/AnomalyLabsIO/SCPSL-ModPatch/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/Shared_Files/clean_launchers/6000.0.43f1/SCPSL.exe";
+    private const string CleanLauncherCacheName = "Unity-6000.0.43f1-clean-SCPSL-aaaaaaaaaaaa.exe.download";
+
+    [Fact]
+    public void CleanLauncherDownloadKeepsItsUnityVersionAndInactiveFileType()
     {
-        Assert.Equal(expected, ToolDownloads.CacheName(new Uri(url)));
+        Assert.Equal(CleanLauncherCacheName, ToolDownloads.CacheName(new Uri(CleanLauncherUrl)));
     }
 
     [Theory]
@@ -77,15 +76,14 @@ public sealed class CacheLayoutTests
         string downloads = Path.Combine(game.Root, ".modlaunch/downloads");
         string oldRoot = nested ? Path.Combine(downloads, "adapter-dependencies") : downloads;
         Directory.CreateDirectory(oldRoot);
-        const string url = "https://github.com/LavaGang/MelonLoader.UnityDependencies/releases/download/6000.0.43f1/Managed.zip";
-        string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(url)));
+        string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(CleanLauncherUrl)));
         string original = Path.Combine(oldRoot, key + ".bin");
         File.WriteAllText(original, "cached download fixture");
         string hash = FileOps.Hash(original);
         File.WriteAllText(original + ".sha256", hash);
         ToolDownloads.CacheDirectory = downloads;
-        string current = ToolDownloads.Download(url, hash);
-        Assert.Equal(Path.Combine(downloads, "Unity-6000.0.43f1-managed.zip"), current);
+        string current = ToolDownloads.Download(CleanLauncherUrl, hash);
+        Assert.Equal(Path.Combine(downloads, CleanLauncherCacheName), current);
         Assert.Equal(hash, FileOps.Hash(current));
         Assert.False(File.Exists(original));
         Assert.False(File.Exists(original + ".sha256"));

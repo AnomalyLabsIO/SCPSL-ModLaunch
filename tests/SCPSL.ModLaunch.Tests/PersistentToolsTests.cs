@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using SCPSL.ModLaunch.Core;
 using SCPSL.ModLaunch.Core.Provisioning;
 using Xunit;
@@ -14,6 +15,7 @@ public sealed class PersistentToolsTests
     private static readonly string New = new('b', 40);
     private const string Archive = "SCPSL.ModPatch.dotnet6.0.zip";
     private const string ProductVersion = "3.1.0+5dcd2f8845a9a0010c228d341fc7272dd376542d";
+    private const string SupersededSource = "EF82117A8FE1676E0FBB243A8096409F67253E0A617EE9E0EB58A1FF1A98EA1D";
 
     [Fact]
     public void MissingMelonLoaderUsesOnlyTheBundledAssetAndNeverReplacesALocalArchive()
@@ -61,6 +63,88 @@ public sealed class PersistentToolsTests
         Assert.Equal(edited, await resolver.ResolvePatchAsync(false, _ => false, default));
         Assert.Equal("packaged engine", File.ReadAllText(engine));
         Assert.Equal(localDefinition, File.ReadAllText(definition));
+        Assert.Empty(transport.Requests);
+    }
+
+    [Theory]
+    [InlineData(SupersededSource)]
+    [InlineData("81747790F553087E07071EDC4345734805E96DD0A07C679486C9ACF7F0CCF53B")]
+    public async Task SupersededBundledEngineRefreshesOnceWithTheSameVersionAndRevision(string sourceHash)
+    {
+        using var game = new TestGame();
+        using var transport = new Transport(_ => throw new InvalidOperationException("Unexpected network request."));
+        var prior = Resolver(game, transport, EnginePackage(Old, "prior bundled engine", Definition("old feed"),
+            sourceHash: sourceHash));
+        var installed = await prior.ResolvePatchAsync(false, _ => false, default);
+        string localDefinition = Definition("tuned feed") + "\r\n";
+        string definition = Path.Combine(installed.Directory, ModPatchBundle.Manifest);
+        File.WriteAllText(definition, localDefinition);
+        byte[] replacement = EnginePackage(Old, "corrected bundled engine", Definition("new feed"));
+        int opens = 0;
+        var resolver = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), new HttpClient(transport, disposeHandler: false),
+            _ => { opens++; return new MemoryStream(replacement); }, _ => { }, _ => ProductVersion);
+
+        var refreshed = await resolver.ResolvePatchAsync(false, _ => throw new InvalidOperationException(), default);
+        var unchanged = await resolver.ResolvePatchAsync(false, _ => throw new InvalidOperationException(), default);
+
+        Assert.Equal("corrected bundled engine", File.ReadAllText(Path.Combine(installed.Directory, ModPatchBundle.Executable)));
+        Assert.Equal(localDefinition, File.ReadAllText(definition));
+        Assert.Equal(installed.ModPatchVersion, refreshed.ModPatchVersion);
+        Assert.Equal(installed.DefinitionRevision, refreshed.DefinitionRevision);
+        Assert.NotEqual(installed.Fingerprint, refreshed.Fingerprint);
+        Assert.Equal(refreshed, unchanged);
+        Assert.Equal(1, opens);
+        Assert.Equal("prior bundled engine", File.ReadAllText(Path.Combine(game.Root, ".modlaunch/tools/.ModPatch-previous", ModPatchBundle.Executable)));
+        Assert.Empty(transport.Requests);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnrelatedBundledAndRecordedOnlineEnginesDoNotInspectTheEmbeddedArchive(bool fromRelease)
+    {
+        using var game = new TestGame();
+        using var transport = new Transport(_ => throw new InvalidOperationException("Unexpected network request."));
+        var prior = Resolver(game, transport, EnginePackage(Old, "installed engine", Definition("installed feed"),
+            sourceHash: fromRelease ? SupersededSource : null));
+        var installed = await prior.ResolvePatchAsync(false, _ => false, default);
+        if (fromRelease)
+        {
+            string originPath = Path.Combine(installed.Directory, ".modlaunch-origin.json");
+            var origin = JsonNode.Parse(File.ReadAllText(originPath))!.AsObject();
+            origin["engineTag"] = "v3.1.0";
+            origin["engineDigest"] = new string('e', 64);
+            FileOps.WriteJson(originPath, origin);
+        }
+        var resolver = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), new HttpClient(transport, disposeHandler: false),
+            _ => throw new InvalidOperationException("Unexpected archive extraction."), _ => { }, _ => ProductVersion);
+
+        Assert.Equal(installed, await resolver.ResolvePatchAsync(false, _ => throw new InvalidOperationException(), default));
+        Assert.False(Directory.Exists(Path.Combine(game.Root, ".modlaunch/tools/.ModPatch-previous")));
+        Assert.Empty(transport.Requests);
+    }
+
+    [Theory]
+    [InlineData("matching")]
+    [InlineData("older-version")]
+    [InlineData("different-revision")]
+    public async Task BundledRefreshKeepsTheInstalledEngineWhenTheCandidateDoesNotMatchTheRefresh(string candidateType)
+    {
+        using var game = new TestGame();
+        using var transport = new Transport(_ => throw new InvalidOperationException("Unexpected network request."));
+        byte[] priorArchive = EnginePackage(Old, "installed engine", Definition("installed feed"), sourceHash: SupersededSource);
+        var prior = Resolver(game, transport, priorArchive);
+        var installed = await prior.ResolvePatchAsync(false, _ => false, default);
+        byte[] candidate = candidateType == "matching" ? priorArchive :
+            EnginePackage(candidateType == "different-revision" ? New : Old, "candidate engine", Definition("new feed"));
+        string ReadVersion(string path) => candidateType == "older-version" && File.ReadAllText(path) == "candidate engine"
+            ? "3.0.0" : ProductVersion;
+        var resolver = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), new HttpClient(transport, disposeHandler: false),
+            _ => new MemoryStream(candidate), _ => { }, ReadVersion);
+
+        Assert.Equal(installed, await resolver.ResolvePatchAsync(false, _ => throw new InvalidOperationException(), default));
+        Assert.Equal("installed engine", File.ReadAllText(Path.Combine(installed.Directory, ModPatchBundle.Executable)));
+        Assert.False(Directory.Exists(Path.Combine(game.Root, ".modlaunch/tools/.ModPatch-previous")));
         Assert.Empty(transport.Requests);
     }
 
@@ -303,7 +387,7 @@ public sealed class PersistentToolsTests
     });
 
     private static byte[] EnginePackage(string revision, string executable, string definition, bool stampCapability = true,
-        bool validInventory = true)
+        bool validInventory = true, string? sourceHash = null)
     {
         var files = new Dictionary<string, byte[]>
         {
@@ -313,7 +397,7 @@ public sealed class PersistentToolsTests
         var identity = new ModPatchBundle
         {
             SchemaVersion = 2, SourceRepository = ModPatchBundle.Repository, SourceRevision = revision,
-            SourceSha256 = PersistentTools.Hash(files[ModPatchBundle.Executable]), TargetFramework = "net6.0-windows",
+            SourceSha256 = sourceHash ?? PersistentTools.Hash(files[ModPatchBundle.Executable]), TargetFramework = "net6.0-windows",
             RuntimeIdentifier = "win-x64", EntryPoint = ModPatchBundle.Executable, SelfContained = false,
             SingleFile = true, Capabilities = stampCapability
                 ? [ModPatchBundle.BundleVersionCapability, ModPatchBundle.PatchRecordCapability]

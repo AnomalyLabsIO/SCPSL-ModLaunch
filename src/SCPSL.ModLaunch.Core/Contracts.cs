@@ -47,7 +47,6 @@ public sealed class PatchResult
     public List<PatchAttempt> Patches { get; set; } = [];
     public List<PreparedFile> Files { get; set; } = [];
     public BundleVersionCorrection? BundleVersion { get; set; }
-    public bool InteropGenerated { get; set; }
 }
 
 public sealed class PreparedSession

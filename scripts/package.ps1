@@ -104,7 +104,6 @@ try {
     $releaseNotices = Join-Path $releaseStage 'third-party-licenses'
     New-Item -ItemType Directory -Path $releaseNotices -Force | Out-Null
     Get-ChildItem -LiteralPath (Join-Path $projectRoot 'third-party-licenses') -File | Copy-Item -Destination $releaseNotices -Force
-    Copy-Item -LiteralPath (Join-Path $adapterStage 'ThirdParty/Il2CppInterop') -Destination (Join-Path $releaseNotices 'Il2CppInterop') -Recurse
     Copy-Item -LiteralPath (Join-Path $projectRoot 'vendor/MelonLoader/PROVENANCE.md') -Destination (Join-Path $releaseNotices 'MelonLoader-PROVENANCE.md') -Force
 
     # Use the verified package's notices so dependency updates cannot retain stale vendor copies.
@@ -130,19 +129,24 @@ try {
         $_.Name -like 'SCPSL.ModPatch.sources.*.zip' -or
         $_.Name -like 'SCPSL.ModPatch.sources.*.zip.sha256'
     } | Remove-Item -Force
-    $legacyNotices = Join-Path $releaseRoot 'third-party-licenses/native-bootstrap-pr13'
-    if (Test-Path -LiteralPath $legacyNotices -PathType Container) {
-        $legacyNoticeParent = Get-Item -LiteralPath (Split-Path -Parent $legacyNotices) -Force
-        $legacyNoticeDirectory = Get-Item -LiteralPath $legacyNotices -Force
-        if ($legacyNoticeParent.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or
-            $legacyNoticeDirectory.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
-            throw 'The obsolete bootstrap notice path in the release output is a link.'
+    $staleNoticeFiles = @{
+        'native-bootstrap-pr13' = @('README.md', 'provenance.json', 'LICENSE-MelonLoader.md', 'NOTICE-MelonLoader.txt', 'LICENSE-Dobby.txt')
+        'Il2CppInterop' = @('Il2CppInterop.Generator.455c42a-source.zip', 'Il2CppInterop.Generator.455c42a-source.zip.sha256',
+            'Il2CppInterop.Generator.dll.sha256', 'LICENSE-GPL-3.0.txt', 'LICENSE-LGPL-3.0.txt', 'PROVENANCE.md')
+    }
+    $releaseNoticeRoot = Join-Path $releaseRoot 'third-party-licenses'
+    foreach ($entry in $staleNoticeFiles.GetEnumerator()) {
+        $noticePath = Join-Path $releaseNoticeRoot $entry.Key
+        if (-not (Test-Path -LiteralPath $noticePath -PathType Container)) { continue }
+        foreach ($directory in Get-Item -LiteralPath $artifactRoot, $releaseRoot, $releaseNoticeRoot, $noticePath -Force) {
+            if ($directory.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+                throw "The release notice path '$noticePath' contains a link."
+            }
         }
-        Get-ChildItem -LiteralPath $legacyNotices -File | Where-Object {
-            $_.Name -in @('README.md', 'provenance.json', 'LICENSE-MelonLoader.md', 'NOTICE-MelonLoader.txt', 'LICENSE-Dobby.txt')
-        } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
-        if (-not (Get-ChildItem -LiteralPath $legacyNotices -Force)) {
-            [IO.Directory]::Delete($legacyNotices)
+        Get-ChildItem -LiteralPath $noticePath -File | Where-Object { $_.Name -in $entry.Value } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+        if (-not (Get-ChildItem -LiteralPath $noticePath -Force)) {
+            [IO.Directory]::Delete($noticePath)
         }
     }
     Get-ChildItem -LiteralPath $releaseStage | Copy-Item -Destination $releaseRoot -Recurse -Force

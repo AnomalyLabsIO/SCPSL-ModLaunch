@@ -9,6 +9,9 @@ internal sealed record GameAssemblyPatchRecord(string BaseDllSha256, string ModP
     IReadOnlyDictionary<int, string> ConfiguredPatches, IReadOnlyList<GameAssemblyPatchRecord.VersionWrite> VersionWrites)
 {
     internal sealed record VersionWrite(string Method, string Source, int FileOffset, byte Before, byte After);
+    internal sealed record ConfiguredWrite(int PatchMethodIndex, int FileOffset, byte[] Before, byte[] After);
+
+    internal IReadOnlyList<ConfiguredWrite> ConfiguredWrites { get; init; } = [];
 
     internal bool HasConfiguredPatches => ConfiguredPatches.Count != 0;
 
@@ -39,9 +42,10 @@ internal sealed record GameAssemblyPatchRecord(string BaseDllSha256, string ModP
         if (metadataVersion <= 0) throw Invalid("metadataVersion");
 
         var configured = new Dictionary<int, string>();
+        var configuredWrites = new List<ConfiguredWrite>();
         var versionWrites = new List<VersionWrite>();
         var methods = new HashSet<string>(StringComparer.Ordinal);
-        var offsets = new HashSet<int>();
+        var ranges = new List<(int Offset, int Length)>();
         foreach (var group in Array(record, "patches").EnumerateArray())
         {
             string method = String(group, "method");
@@ -50,14 +54,24 @@ internal sealed record GameAssemblyPatchRecord(string BaseDllSha256, string ModP
             if (writes.GetArrayLength() == 0) throw Invalid("empty method writes");
             foreach (var write in writes.EnumerateArray())
             {
-                if (Property(write, "verified").ValueKind != JsonValueKind.True) throw Invalid("verified");
+                if (write.ValueKind != JsonValueKind.Object) throw Invalid("write");
                 if (write.TryGetProperty("patchMethodIndex", out _))
                 {
                     int index = Integer(write, "patchMethodIndex");
-                    if (index < 0 || !configured.TryAdd(index, method) || write.TryGetProperty("source", out _) ||
-                        write.TryGetProperty("fileOffset", out _) || write.TryGetProperty("beforeHex", out _) ||
-                        write.TryGetProperty("afterHex", out _))
+                    if (index < 0 || !configured.TryAdd(index, method) || write.TryGetProperty("source", out _))
                         throw Invalid("configured patch write");
+                    // Earlier schema-1 exports recorded only the definition index. If any range
+                    // field is present, require the complete range and verify the actual bytes.
+                    if (write.TryGetProperty("fileOffset", out _) || write.TryGetProperty("beforeHex", out _) ||
+                        write.TryGetProperty("afterHex", out _))
+                    {
+                        int position = Integer(write, "fileOffset");
+                        byte[] original = HexBytes(write, "beforeHex");
+                        byte[] patched = HexBytes(write, "afterHex");
+                        if (original.Length != patched.Length) throw Invalid("configured patch range length");
+                        VerifyRange(position, patched);
+                        configuredWrites.Add(new ConfiguredWrite(index, position, original, patched));
+                    }
                     continue;
                 }
 
@@ -65,12 +79,9 @@ internal sealed record GameAssemblyPatchRecord(string BaseDllSha256, string ModP
                 int offset = Integer(write, "fileOffset");
                 byte before = HexByte(write, "beforeHex");
                 byte after = HexByte(write, "afterHex");
-                if (source is not ("gameVersionEdit" or "buildTypeOverride") || offset < 0 || offset >= file.Length ||
-                    !offsets.Add(offset))
+                if (source is not ("gameVersionEdit" or "buildTypeOverride"))
                     throw Invalid("version patch write");
-                file.Position = offset;
-                if (file.ReadByte() != after)
-                    throw new InvalidDataException($"Recorded ModPatch write at file offset {offset} disagrees with GameAssembly.dll.");
+                VerifyRange(offset, [after]);
                 versionWrites.Add(new VersionWrite(method, source, offset, before, after));
             }
         }
@@ -78,7 +89,19 @@ internal sealed record GameAssemblyPatchRecord(string BaseDllSha256, string ModP
         return new GameAssemblyPatchRecord(Hash(record, "baseDllSha256"), String(record, "modPatchVersion"),
             Hash(record, "patchInfoSha256"), String(record, "profile"), NullableString(record, "gameVersion"),
             NullableString(record, "gameBuildType"), NullableString(record, "unityVersion"), metadataVersion,
-            configured, versionWrites);
+            configured, versionWrites) { ConfiguredWrites = configuredWrites };
+
+        void VerifyRange(int offset, byte[] expected)
+        {
+            if (offset < 0 || offset > file.Length - expected.Length ||
+                ranges.Any(range => offset < (long)range.Offset + range.Length && range.Offset < (long)offset + expected.Length))
+                throw Invalid("patch byte range");
+            ranges.Add((offset, expected.Length));
+            file.Position = offset;
+            using var reader = new BinaryReader(file, System.Text.Encoding.UTF8, leaveOpen: true);
+            if (!reader.ReadBytes(expected.Length).AsSpan().SequenceEqual(expected))
+                throw new InvalidDataException($"Recorded ModPatch write at file offset {offset} disagrees with GameAssembly.dll.");
+        }
     }
 
     private static JsonElement Property(JsonElement parent, string name) =>
@@ -116,6 +139,12 @@ internal sealed record GameAssemblyPatchRecord(string BaseDllSha256, string ModP
     {
         string value = String(parent, name);
         return value.Length == 2 && value.All(Uri.IsHexDigit) ? Convert.FromHexString(value)[0] : throw Invalid(name);
+    }
+
+    private static byte[] HexBytes(JsonElement parent, string name)
+    {
+        string value = String(parent, name);
+        return value.Length % 2 == 0 && value.All(Uri.IsHexDigit) ? Convert.FromHexString(value) : throw Invalid(name);
     }
 
     private static InvalidDataException Invalid(string field) => new($"Invalid GameAssembly patch record field {field}.");

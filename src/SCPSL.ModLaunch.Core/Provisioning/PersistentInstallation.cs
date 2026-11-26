@@ -1,3 +1,4 @@
+using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -30,7 +31,13 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, F
             if (!backup.IsAvailable()) throw new IOException("Run --modlaunch-backup before --modlaunch-patch.");
             backup.ValidateRecordedOriginals();
         }
-        if (!patchOnly) RuntimeInstallation.Preflight(root, backup.GetOwnedProxyPaths(PersistentTools.BootstrapSha256));
+        Dictionary<string, string>? externalProxies = null;
+        if (!patchOnly)
+        {
+            var owned = backup.GetOwnedProxyPaths(PersistentTools.BootstrapSha256);
+            externalProxies = IdentifyExternalMelonLoaderProxies(owned);
+            RuntimeInstallation.Preflight(root, owned.Concat(externalProxies.Keys).ToHashSet(StringComparer.OrdinalIgnoreCase));
+        }
 
         var selected = await tools.ResolvePatchAsync(checkUpdates, confirm, ct);
         var runtime = resolveHost();
@@ -56,7 +63,11 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, F
             if (plugin.Length == 0) throw new InvalidDataException("The packaged SCP:SL MelonLoader plugin is empty.");
             archive = tools.ResolveMelonArchive();
             bootstrap = tools.ResolveMelonBootstrap(archive);
-            if (backup.MigrateLegacyInstallation()) log("Restored the verified originals for the MelonLoader 0.7.4 upgrade.");
+            if (backup.MigrateLegacyInstallation(externalProxies?.GetValueOrDefault(GameFileBackup.LegacyProxyPath)))
+            {
+                externalProxies?.Remove(GameFileBackup.LegacyProxyPath);
+                log("Restored the verified originals for the MelonLoader 0.7.4 upgrade.");
+            }
         }
 
         backup.RecoverInstallation(bootstrap is { } bootstrapPath ? () => bootstrapPath : null);
@@ -111,6 +122,39 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, F
         }
 
         ct.ThrowIfCancellationRequested();
-        backup.CompleteInstallation(bootstrap!, PersistentTools.BootstrapSha256);
+        backup.CompleteInstallation(bootstrap!, PersistentTools.BootstrapSha256, externalProxies);
+    }
+
+    private Dictionary<string, string> IdentifyExternalMelonLoaderProxies(IReadOnlySet<string> owned)
+    {
+        var recognized = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string relative in new[] { GameFileBackup.ProxyPath, GameFileBackup.LegacyProxyPath })
+        {
+            string path = FileOps.SafePath(root, relative);
+            if (owned.Contains(relative) || !File.Exists(path)) continue;
+            byte[] image = File.ReadAllBytes(path);
+            string hash = Convert.ToHexString(SHA256.HashData(image));
+            if (FileOps.HashEquals(hash, PersistentTools.BootstrapSha256) ||
+                FileOps.HashEquals(hash, BundledNativeBootstrap.NativeDllSha256) || IsMelonLoaderProxy(image))
+                recognized.Add(relative, hash);
+        }
+        return recognized;
+    }
+
+    private static bool IsMelonLoaderProxy(byte[] image)
+    {
+        // Stock native proxies from both supported generations identify the bootstrap
+        // assembly and the managed host. Inspect the bytes without loading the DLL.
+        if (image.AsSpan().IndexOf("MelonLoader.Bootstrap"u8) < 0 ||
+            image.AsSpan().IndexOf(Encoding.Unicode.GetBytes("MelonLoader.NativeHost")) < 0)
+            return false;
+
+        try
+        {
+            using var pe = new PEReader(new MemoryStream(image, writable: false));
+            return pe.PEHeaders.PEHeader is { Magic: PEMagic.PE32Plus } &&
+                pe.PEHeaders.CoffHeader.Machine == Machine.Amd64 && pe.PEHeaders.IsDll;
+        }
+        catch (BadImageFormatException) { return false; }
     }
 }

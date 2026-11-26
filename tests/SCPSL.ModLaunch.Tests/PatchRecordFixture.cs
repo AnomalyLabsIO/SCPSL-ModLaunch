@@ -15,7 +15,7 @@ internal static class PatchRecordFixture
         {
             schemaVersion = 1, baseDllSha256 = baselineSha256, modPatchVersion, patchInfoSha256, profile = "Fixture profile",
             gameVersion, gameBuildType = "Release", unityVersion = "6000.4.11f1", metadataVersion = 39,
-            patches = new[] { new { method = "Fixture$$Run", writes = new[] { new { patchMethodIndex = 0, verified = true } } } }
+            patches = new[] { new { method = "Fixture$$Run", writes = new[] { new { patchMethodIndex = 0 } } } }
         })!.AsObject();
 
     internal static byte[] Create(string? json)

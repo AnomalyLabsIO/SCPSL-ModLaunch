@@ -195,6 +195,105 @@ public sealed class GameFileBackupTests
         Assert.False(File.Exists(proxy));
     }
 
+    [Theory]
+    [InlineData(GameFileBackup.ProxyPath)]
+    [InlineData(GameFileBackup.LegacyProxyPath)]
+    public async Task ApprovedMelonLoaderProxyIsArchivedBeforeReplacementAndStaysArchivedAfterRestore(string relative)
+    {
+        using var game = PersistentGameTests.NewRecordGame();
+        var backup = new GameFileBackup(game.Root);
+        await MakePatchReceipt(game, backup);
+        game.Write(".modlaunch/bootstrap.bin", [19, 24]);
+        string bootstrap = Path.Combine(game.Root, ".modlaunch/bootstrap.bin");
+        string bootstrapHash = FileOps.Hash(bootstrap);
+        byte[] externalProxy = [34, 35, 36];
+        game.Write(relative, externalProxy);
+        string live = Path.Combine(game.Root, relative);
+        string proxyHash = FileOps.Hash(live);
+        string history = Path.Combine(game.Root, ".modlaunch/proxy-history", proxyHash, relative + ".bak");
+        var approved = new Dictionary<string, string> { [relative] = proxyHash };
+
+        Assert.Throws<IOException>(() => backup.CompleteInstallation(bootstrap, bootstrapHash));
+        Assert.Equal(externalProxy, File.ReadAllBytes(live));
+        Assert.False(File.Exists(history));
+        backup.CompleteInstallation(bootstrap, bootstrapHash, approved);
+
+        string winHttp = Path.Combine(game.Root, GameFileBackup.ProxyPath);
+        Assert.Equal(bootstrapHash, FileOps.Hash(winHttp));
+        Assert.Equal(externalProxy, File.ReadAllBytes(history));
+        Assert.False(File.Exists(Path.Combine(game.Root, GameFileBackup.LegacyProxyPath)));
+        Assert.False(backup.MigrateLegacyInstallation());
+        Assert.True(backup.Restore(_ => throw new InvalidOperationException("Expected known proxy ownership.")));
+        Assert.False(File.Exists(winHttp));
+        Assert.Equal(externalProxy, File.ReadAllBytes(history));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptedProxyMigrationRequiresVerifiedArchivesBeforeRecoveringOrRestoring(bool restore)
+    {
+        using var game = PersistentGameTests.NewRecordGame();
+        var backup = new GameFileBackup(game.Root);
+        await MakePatchReceipt(game, backup);
+        game.Write(".modlaunch/bootstrap.bin", [19, 24]);
+        game.Write(".modlaunch/wrong-bootstrap.bin", [20]);
+        string bootstrap = Path.Combine(game.Root, ".modlaunch/bootstrap.bin");
+        string wrongBootstrap = Path.Combine(game.Root, ".modlaunch/wrong-bootstrap.bin");
+        string bootstrapHash = FileOps.Hash(bootstrap);
+        const string winHttp = GameFileBackup.ProxyPath;
+        const string legacy = GameFileBackup.LegacyProxyPath;
+        byte[] legacyBytes = [42];
+        byte[] winHttpBytes = [43];
+        game.Write(legacy, legacyBytes);
+        game.Write(winHttp, winHttpBytes);
+        var approved = new Dictionary<string, string>
+        {
+            [legacy] = FileOps.Hash(Path.Combine(game.Root, legacy)),
+            [winHttp] = FileOps.Hash(Path.Combine(game.Root, winHttp))
+        };
+
+        Assert.Throws<InvalidDataException>(() => backup.CompleteInstallation(wrongBootstrap, bootstrapHash, approved));
+        Assert.False(backup.MigrateLegacyInstallation());
+        Assert.Contains(legacy, backup.GetOwnedProxyPaths(bootstrapHash));
+        Assert.Contains(winHttp, backup.GetOwnedProxyPaths(bootstrapHash));
+
+        string history = Path.Combine(game.Root, ".modlaunch/proxy-history", approved[legacy], legacy + ".bak");
+        File.WriteAllBytes(history, [44]);
+        Assert.DoesNotContain(legacy, backup.GetOwnedProxyPaths(bootstrapHash));
+        Assert.Throws<InvalidDataException>(() => backup.RecoverInstallation(() => bootstrap));
+        Assert.Throws<InvalidDataException>(() => backup.Restore(_ => true));
+        Assert.Equal(legacyBytes, File.ReadAllBytes(Path.Combine(game.Root, legacy)));
+        Assert.Equal(winHttpBytes, File.ReadAllBytes(Path.Combine(game.Root, winHttp)));
+
+        File.WriteAllBytes(history, legacyBytes);
+        if (restore)
+            Assert.True(backup.Restore(_ => throw new InvalidOperationException("The journal already verifies the displaced proxies.")));
+        else
+        {
+            backup.RecoverInstallation(() => bootstrap);
+            Assert.Equal(bootstrapHash, FileOps.Hash(Path.Combine(game.Root, winHttp)));
+        }
+        Assert.False(File.Exists(Path.Combine(game.Root, legacy)));
+        Assert.Equal(!restore, File.Exists(Path.Combine(game.Root, winHttp)));
+        Assert.Equal(legacyBytes, File.ReadAllBytes(history));
+    }
+
+    private static Task<GameFileBackup.PatchIdentity> MakePatchReceipt(TestGame game, GameFileBackup backup) =>
+        backup.PatchAsync(true, new string('a', 64), receipt =>
+        {
+            foreach (string path in GameFileBackup.PatchPaths) game.Write(path, [17]);
+            FileOps.WriteJson(receipt, new PatchResult
+            {
+                GameVersion = "15.0.0",
+                MetadataVersion = 39,
+                UnityVersion = "6000.4.11f1",
+                Patches = [new PatchAttempt("fixture", "applied")],
+                Files = GameFileBackup.PatchPaths.Select(path => new PreparedFile(path, FileOps.Hash(Path.Combine(game.Root, path)))).ToList()
+            });
+            return Task.CompletedTask;
+        });
+
     private static string WriteLegacyInventory(TestGame game, GameFileBackup backup, string phase)
     {
         backup.Create();

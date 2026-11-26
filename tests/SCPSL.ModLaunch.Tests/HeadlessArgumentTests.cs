@@ -8,7 +8,7 @@ public sealed class HeadlessArgumentTests
     [Theory]
     [InlineData("true")]
     [InlineData("false")]
-    public void MelonLoaderGenerationCanBeExplicitlySelected(string value)
+    public void LegacyMelonLoaderOptionCanBeParsed(string value)
     {
         var options = Program.ParseArguments(["prepare", "--game-dir", "stage", "--patch-info", "patchinfo.json",
             "--result", "result.json", "--skip-melonloader", value]);
@@ -19,13 +19,13 @@ public sealed class HeadlessArgumentTests
     [InlineData("yes")]
     [InlineData("")]
     [InlineData("--result")]
-    public void InvalidMelonLoaderModesAreRejected(string value)
+    public void InvalidLegacyMelonLoaderOptionValuesAreRejected(string value)
     {
         Assert.Throws<ArgumentException>(() => Program.ParseArguments(["prepare", "--skip-melonloader", value]));
     }
 
     [Fact]
-    public void RepeatedMelonLoaderModesAreRejected()
+    public void RepeatedLegacyMelonLoaderOptionsAreRejected()
     {
         Assert.Throws<ArgumentException>(() => Program.ParseArguments(["prepare", "--skip-melonloader", "true", "--skip-melonloader", "false"]));
     }

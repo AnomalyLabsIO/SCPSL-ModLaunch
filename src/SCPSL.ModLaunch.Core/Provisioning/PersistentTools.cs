@@ -16,6 +16,11 @@ public sealed class PersistentTools
     internal const string MelonArchive = "MelonLoader-0.7.4.2673.x64.zip";
     internal const string BootstrapSha256 = "CAFCA9BBD0EAF75FD35009524F6E5C9676E4C6A10C7FB1A908B09A55D3592E26";
     private const string EngineArchive = "SCPSL.ModPatch.dotnet6.0.zip";
+    private static readonly string[] SupersededBundledSourceHashes =
+    [
+        "EF82117A8FE1676E0FBB243A8096409F67253E0A617EE9E0EB58A1FF1A98EA1D",
+        "81747790F553087E07071EDC4345734805E96DD0A07C679486C9ACF7F0CCF53B"
+    ];
     private const string Bundle = "bundle.json";
     private const string OriginFile = ".modlaunch-origin.json";
     private const string Api = "https://api.github.com/repos/" + ModPatchBundle.Repository;
@@ -81,6 +86,24 @@ public sealed class PersistentTools
                         next = BuildOrigin(incoming, ModPatchBundle.Read(incoming), replacement);
                 }
                 bool onlineEngine = next != null;
+
+                if (incoming == null && !replaceEngine && !missingEngine && origin.EngineTag == null &&
+                    SupersededBundledSourceHashes.Any(hash => FileOps.HashEquals(bundle.SourceSha256, hash)) &&
+                    FileOps.HashEquals(origin.EngineSourceHash, bundle.SourceSha256))
+                {
+                    // The corrected bundled export shares the previous export's version and Git revision.
+                    string fallback = Packaged();
+                    var candidate = ModPatchBundle.Read(fallback, verifyPackage: false);
+                    if (!FileOps.HashEquals(candidate.SourceSha256, bundle.SourceSha256) &&
+                        string.Equals(candidate.SourceRevision, bundle.SourceRevision, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(readProductVersion(FileOps.SafePath(fallback, ModPatchBundle.Executable)),
+                            readProductVersion(executable), StringComparison.Ordinal))
+                    {
+                        incoming = fallback;
+                        next = BuildOrigin(fallback, candidate, null);
+                        log("Refreshing the previous bundled ModPatch export.");
+                    }
+                }
 
                 if (incoming == null && installed == target && missingEngine && !replaceEngine)
                 {
