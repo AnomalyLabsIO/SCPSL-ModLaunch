@@ -1,6 +1,9 @@
 namespace SCPSL.ModLaunch.Core;
 
-public sealed record ModEntry(string RelativePath, string Name, bool Enabled, string Sha256);
+public sealed record ModEntry(string RelativePath, string Name, bool Enabled, string Sha256)
+{
+    public ModAssemblyMetadata Metadata { get; init; } = ModAssemblyMetadata.Empty;
+}
 
 /// <summary>Lists user mods without loading them. The caller holds the game directory lock while editing.</summary>
 public static class ModCatalog
@@ -20,7 +23,13 @@ public static class ModCatalog
                 if (!TryGetEnabled(relative, out bool enabled)) continue;
                 string safe = FileOps.SafePath(root, relative);
                 string name = Path.GetFileName(enabled ? relative : relative[..^DisabledSuffix.Length]);
-                entries.Add(new ModEntry(relative, name, enabled, FileOps.Hash(safe)));
+                using var stream = new FileStream(safe, FileMode.Open, FileAccess.Read, FileShare.Read);
+                string sha256 = FileOps.Hash(stream);
+                stream.Position = 0;
+                entries.Add(new ModEntry(relative, name, enabled, sha256)
+                {
+                    Metadata = ModAssemblyMetadata.Read(stream)
+                });
             }
         }
         return entries.OrderBy(entry => entry.RelativePath, StringComparer.OrdinalIgnoreCase).ToArray();

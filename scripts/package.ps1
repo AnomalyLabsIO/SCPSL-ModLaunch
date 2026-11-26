@@ -4,8 +4,7 @@ param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
     [switch]$SkipTests,
     [string]$NuGetSource,
-    [string]$ReleaseVersion,
-    [string]$NativeBootstrapPath
+    [string]$ReleaseVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,32 +13,16 @@ $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $artifactRoot = Join-Path $projectRoot 'artifacts'
 $stageRoot = Join-Path $artifactRoot ('staging/' + [guid]::NewGuid().ToString('N'))
 $adapterStage = Join-Path $stageRoot 'adapter'
+$pluginStage = Join-Path $stageRoot 'plugin'
 $launcherStage = Join-Path $stageRoot 'launcher'
 $releaseStage = Join-Path $stageRoot 'release'
 $releaseRoot = Join-Path $artifactRoot 'release'
 $bundlePath = Join-Path $artifactRoot 'adapter-bundled.zip'
-$nativeBundlePath = Join-Path $stageRoot 'native-bootstrap-pr13.zip'
-$nativeProvenanceDirectory = Join-Path $projectRoot 'vendor/native-bootstrap-pr13'
-$nativeProvenancePath = Join-Path $nativeProvenanceDirectory 'provenance.json'
-$nativeExpectedHash = '18B6DA09BB8976F0036AEAE428F21D95E2C222420A17C8B985AF4B6D59551BF0'
-$nativeExpectedLength = 11058688
-$melonArchivePath = Join-Path $projectRoot 'vendor/MelonLoader/MelonLoader-0.7.3.x64.zip'
-$melonExpectedHash = '5B2B2F3D1CD42B59EC886C5BDC2663EDAE87A0097A4F4A8F58C0965A99DDA416'
-if ((Get-FileHash -LiteralPath $melonArchivePath -Algorithm SHA256).Hash -ne $melonExpectedHash) {
-    throw 'The embedded MelonLoader archive must match the pinned 0.7.3 Windows x64 distribution.'
-}
-if (-not $NativeBootstrapPath) {
-    $NativeBootstrapPath = Join-Path $nativeProvenanceDirectory 'version.dll'
-}
-$NativeBootstrapPath = [IO.Path]::GetFullPath($NativeBootstrapPath)
-if (-not (Test-Path -LiteralPath $NativeBootstrapPath -PathType Leaf)) { throw 'The qualified PR13 native bootstrap is missing. Pass -NativeBootstrapPath with the pinned binary.' }
-if ((Get-Item -LiteralPath $NativeBootstrapPath).Length -ne $nativeExpectedLength -or
-    (Get-FileHash -LiteralPath $NativeBootstrapPath -Algorithm SHA256).Hash -ne $nativeExpectedHash) {
-    throw 'NativeBootstrapPath does not match the qualified PR13 binary identity.'
-}
-$nativeProvenance = Get-Content -LiteralPath $nativeProvenancePath -Raw | ConvertFrom-Json
-if ($nativeProvenance.binary.sha256 -ne $nativeExpectedHash -or $nativeProvenance.binary.length -ne $nativeExpectedLength) {
-    throw 'Native bootstrap provenance does not match the packaging pin.'
+$melonArchivePath = Join-Path $projectRoot 'vendor/MelonLoader/MelonLoader-0.7.4.2673.x64.zip'
+$melonExpectedHash = '6B9517411A84A2C9DF7277C46A33AE1E10842CBF0F06AD7A51DBB4DE8762F920'
+if (-not (Test-Path -LiteralPath $melonArchivePath -PathType Leaf) -or
+    (Get-FileHash -LiteralPath $melonArchivePath -Algorithm SHA256).Hash -ne $melonExpectedHash) {
+    throw 'The embedded MelonLoader archive must match the pinned 0.7.4.2673 Windows x64 CI build.'
 }
 
 
@@ -52,14 +35,6 @@ if ($ReleaseVersion) {
     $parsedVersion = [version]$ReleaseVersion
     if (@($parsedVersion.Major, $parsedVersion.Minor, $parsedVersion.Build, $parsedVersion.Revision).Where({ $_ -gt 65535 }).Count) {
         throw 'Release version components must fit Windows file-version fields (0-65535).'
-    }
-}
-
-function Copy-NativeBootstrapNotices {
-    param([string]$Destination)
-    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
-    foreach ($name in @('README.md', 'provenance.json', 'LICENSE-MelonLoader.md', 'NOTICE-MelonLoader.txt', 'LICENSE-Dobby.txt')) {
-        Copy-Item -LiteralPath (Join-Path $nativeProvenanceDirectory $name) -Destination $Destination -Force
     }
 }
 
@@ -87,57 +62,32 @@ try {
     Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination $adapterStage
     Copy-Item -LiteralPath (Join-Path $projectRoot 'THIRD_PARTY_NOTICES.md') -Destination $adapterStage
     Copy-Item -LiteralPath (Join-Path $projectRoot 'third-party-licenses') -Destination $adapterStage -Recurse
-    Copy-NativeBootstrapNotices (Join-Path $adapterStage 'third-party-licenses/native-bootstrap-pr13')
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $modPatchVendor = Join-Path $projectRoot 'vendor/ModPatch'
     $modPatchPackage = Get-ModPatchPackage -Directory $modPatchVendor
+    $recordReader = Join-Path $modPatchVendor 'ModPatchResourceReader.cs'
+    if ((Get-FileHash -LiteralPath $recordReader -Algorithm SHA256).Hash -ne $modPatchPackage.ReaderSha256) {
+        throw 'The vendored ModPatch PE record reader differs from the corresponding source archive. Reimport the verified package.'
+    }
+    if ('unity-type-tree-embedding' -cin $modPatchPackage.Identity.capabilities) {
+        throw 'The packaged ModPatch engine must preserve stripped assets.'
+    }
     if ('clean_launchers/6000.4.11f1/SCPSL.exe' -cnotin $modPatchPackage.Identity.files.relativePath) {
         throw 'The ModPatch package must contain the verified Unity 6000.4.11f1 clean launcher.'
     }
     $modPatchArchive = $modPatchPackage.ArchivePath
     $modPatchStage = Join-Path $stageRoot 'ModPatch'
     [IO.Compression.ZipFile]::ExtractToDirectory($modPatchArchive, $modPatchStage)
-    $melonSchemaPath = Join-Path $stageRoot 'MelonLoader-0.7.3.unity-6000.4.11f1.dll'
-    $schemaArgs = @{
-        StockArchive = $melonArchivePath
-        PlayerSettingsSchema = Join-Path $modPatchStage 'unity_schemas/6000.4.11f1.json'
-        WorkDirectory = Join-Path $stageRoot 'melon-schema'
-        OutputPath = $melonSchemaPath
-    }
-    & (Join-Path $PSScriptRoot 'write-melonloader-schema.ps1') @schemaArgs
+    Invoke-DotNet @('build', 'SCPSL.Bootstrap/SCPSL.ML.Bootstrap/SCPSL.ML.Bootstrap.csproj', '-c', $Configuration, '-o', $pluginStage)
+    $pluginPath = Join-Path $pluginStage 'SCPSL.ML.Bootstrap.dll'
+    if (-not (Test-Path -LiteralPath $pluginPath -PathType Leaf)) { throw 'The SCP:SL MelonLoader plugin was not built.' }
     $uniqueBundle = Join-Path $stageRoot 'adapter-bundled.zip'
     [IO.Compression.ZipFile]::CreateFromDirectory($adapterStage, $uniqueBundle, [IO.Compression.CompressionLevel]::Optimal, $false)
     Copy-Item -LiteralPath $uniqueBundle -Destination $bundlePath -Force
-    # Keep the payload an ordinary deterministic one-entry ZIP; the runtime validates the DLL pin.
-    $nativeStream = [IO.File]::Open($nativeBundlePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
-    try {
-        $nativeArchive = [IO.Compression.ZipArchive]::new($nativeStream, [IO.Compression.ZipArchiveMode]::Create, $true)
-        try {
-            $nativeEntry = $nativeArchive.CreateEntry('version.dll', [IO.Compression.CompressionLevel]::Optimal)
-            $nativeEntry.LastWriteTime = [DateTimeOffset]::new(1980, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
-            $nativeEntry.ExternalAttributes = 0
-            $nativeInput = [IO.File]::OpenRead($NativeBootstrapPath)
-            $nativeOutput = $nativeEntry.Open()
-            try { $nativeInput.CopyTo($nativeOutput) }
-            finally { $nativeOutput.Dispose(); $nativeInput.Dispose() }
-        } finally { $nativeArchive.Dispose() }
-    } finally { $nativeStream.Dispose() }
-    $nativeCheck = [IO.Compression.ZipFile]::OpenRead($nativeBundlePath)
-    try {
-        if ($nativeCheck.Entries.Count -ne 1 -or $nativeCheck.Entries[0].FullName -cne 'version.dll' -or $nativeCheck.Entries[0].Length -ne $nativeExpectedLength) {
-            throw 'The native bootstrap resource ZIP has an unexpected layout.'
-        }
-        $nativeEntryStream = $nativeCheck.Entries[0].Open()
-        $nativeHasher = [Security.Cryptography.SHA256]::Create()
-        try { $nativeArchivedHash = [Convert]::ToHexString($nativeHasher.ComputeHash($nativeEntryStream)) }
-        finally { $nativeHasher.Dispose(); $nativeEntryStream.Dispose() }
-        if ($nativeArchivedHash -ne $nativeExpectedHash) { throw 'The native resource ZIP changed the qualified DLL bytes.' }
-    } finally { $nativeCheck.Dispose() }
-    Copy-Item -LiteralPath $nativeBundlePath -Destination (Join-Path $artifactRoot 'native-bootstrap-pr13.zip') -Force
     Invoke-DotNet (@('publish', 'src/SCPSL.ModLaunch/SCPSL.ModLaunch.csproj', '-o', $launcherStage, "-p:AdapterBundlePath=$bundlePath",
-        "-p:NativeBootstrapBundlePath=$nativeBundlePath", "-p:ModPatchBundlePath=$modPatchArchive", "-p:MelonLoaderBundlePath=$melonArchivePath",
-        "-p:MelonLoaderSchemaPath=$melonSchemaPath") + $publishOptions)
+        "-p:ModPatchBundlePath=$modPatchArchive", "-p:MelonLoaderBundlePath=$melonArchivePath",
+        "-p:BootstrapPluginPath=$pluginPath") + $publishOptions)
     $launcherExe = Join-Path $launcherStage 'SCPSL-ModLaunch.exe'
     if (-not (Test-Path -LiteralPath $launcherExe)) { throw 'The launcher publish did not produce SCPSL-ModLaunch.exe.' }
     if ($ReleaseVersion) {
@@ -154,8 +104,8 @@ try {
     $releaseNotices = Join-Path $releaseStage 'third-party-licenses'
     New-Item -ItemType Directory -Path $releaseNotices -Force | Out-Null
     Get-ChildItem -LiteralPath (Join-Path $projectRoot 'third-party-licenses') -File | Copy-Item -Destination $releaseNotices -Force
-    Copy-NativeBootstrapNotices (Join-Path $releaseNotices 'native-bootstrap-pr13')
     Copy-Item -LiteralPath (Join-Path $adapterStage 'ThirdParty/Il2CppInterop') -Destination (Join-Path $releaseNotices 'Il2CppInterop') -Recurse
+    Copy-Item -LiteralPath (Join-Path $projectRoot 'vendor/MelonLoader/PROVENANCE.md') -Destination (Join-Path $releaseNotices 'MelonLoader-PROVENANCE.md') -Force
 
     # Use the verified package's notices so dependency updates cannot retain stale vendor copies.
     Copy-Item -LiteralPath (Join-Path $modPatchStage 'licenses') -Destination (Join-Path $releaseNotices 'ModPatch') -Recurse
@@ -180,6 +130,21 @@ try {
         $_.Name -like 'SCPSL.ModPatch.sources.*.zip' -or
         $_.Name -like 'SCPSL.ModPatch.sources.*.zip.sha256'
     } | Remove-Item -Force
+    $legacyNotices = Join-Path $releaseRoot 'third-party-licenses/native-bootstrap-pr13'
+    if (Test-Path -LiteralPath $legacyNotices -PathType Container) {
+        $legacyNoticeParent = Get-Item -LiteralPath (Split-Path -Parent $legacyNotices) -Force
+        $legacyNoticeDirectory = Get-Item -LiteralPath $legacyNotices -Force
+        if ($legacyNoticeParent.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or
+            $legacyNoticeDirectory.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+            throw 'The obsolete bootstrap notice path in the release output is a link.'
+        }
+        Get-ChildItem -LiteralPath $legacyNotices -File | Where-Object {
+            $_.Name -in @('README.md', 'provenance.json', 'LICENSE-MelonLoader.md', 'NOTICE-MelonLoader.txt', 'LICENSE-Dobby.txt')
+        } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+        if (-not (Get-ChildItem -LiteralPath $legacyNotices -Force)) {
+            [IO.Directory]::Delete($legacyNotices)
+        }
+    }
     Get-ChildItem -LiteralPath $releaseStage | Copy-Item -Destination $releaseRoot -Recurse -Force
     Write-Host "Release artifacts: $releaseRoot"
 }

@@ -9,7 +9,7 @@ public sealed class GameFileBackupTests
     [Fact]
     public void BackupMirrorsTheFourOriginalsAndKeepsTheFirstIdentities()
     {
-        using var game = new TestGame();
+        using var game = PersistentGameTests.NewRecordGame();
         var backup = new GameFileBackup(game.Root);
         Assert.False(backup.IsAvailable());
         backup.Create();
@@ -36,7 +36,7 @@ public sealed class GameFileBackupTests
     [Fact]
     public void DeclineOrCorruptBackupWritesNoLiveFile()
     {
-        using var game = new TestGame();
+        using var game = PersistentGameTests.NewRecordGame();
         var backup = new GameFileBackup(game.Root);
         backup.Create();
         game.Write("GameAssembly.dll", [11]);
@@ -49,7 +49,7 @@ public sealed class GameFileBackupTests
     [Fact]
     public void LockedLaterDestinationIsReportedBeforeWritingTheFirstFile()
     {
-        using var game = new TestGame();
+        using var game = PersistentGameTests.NewRecordGame();
         var backup = new GameFileBackup(game.Root);
         backup.Create();
         game.Write("GameAssembly.dll", [11]);
@@ -62,7 +62,7 @@ public sealed class GameFileBackupTests
     [Fact]
     public void RejectsAChangedDestinationAfterConfirmationBeforeFirstWrite()
     {
-        using var game = new TestGame();
+        using var game = PersistentGameTests.NewRecordGame();
         var backup = new GameFileBackup(game.Root);
         backup.Create();
         game.Write("GameAssembly.dll", [11]);
@@ -77,7 +77,7 @@ public sealed class GameFileBackupTests
     [Fact]
     public void InterruptedBackupResumesOnlyFromTheRecordedOriginals()
     {
-        using var game = new TestGame();
+        using var game = PersistentGameTests.NewRecordGame();
         var backup = new GameFileBackup(game.Root);
         backup.Create();
         string statePath = Path.Combine(game.Root, ".modlaunch", "backup-state.json");
@@ -98,7 +98,7 @@ public sealed class GameFileBackupTests
     [Fact]
     public void LegacyJournalAndMissingInputsPreventBackupPublication()
     {
-        using var game = new TestGame();
+        using var game = PersistentGameTests.NewRecordGame();
         var backup = new GameFileBackup(game.Root);
         game.Write(".modlaunch/session.json", [1]);
         Assert.Throws<IOException>(backup.Create);
@@ -107,6 +107,143 @@ public sealed class GameFileBackupTests
         File.Delete(Path.Combine(game.Root, GameFileContract.BundleVersionPath));
         Assert.Throws<FileNotFoundException>(backup.Create);
         Assert.False(File.Exists(Path.Combine(game.Root, ".modlaunch", "backup-state.json")));
+    }
+
+    [Theory]
+    [InlineData("completed")]
+    [InlineData("install")]
+    [InlineData("restore")]
+    public void MigratesPinnedLegacyProxyAndRecoversInterruptedWrites(string phase)
+    {
+        using var game = PersistentGameTests.NewRecordGame();
+        var backup = new GameFileBackup(game.Root);
+        WriteLegacyInventory(game, backup, phase);
+
+        Assert.Contains("version.dll", backup.GetOwnedProxyPaths(new string('a', 64)));
+        Assert.True(backup.MigrateLegacyInstallation());
+        Assert.False(backup.MigrateLegacyInstallation());
+        Assert.False(File.Exists(Path.Combine(game.Root, "version.dll")));
+        Assert.Equal(game.Originals["GameAssembly.dll"], File.ReadAllBytes(Path.Combine(game.Root, "GameAssembly.dll")));
+
+        game.Write("version.dll", [86]);
+        Assert.True(backup.Restore(_ => throw new InvalidOperationException("Unexpected legacy proxy ownership.")));
+        Assert.Equal(new byte[] { 86 }, File.ReadAllBytes(Path.Combine(game.Root, "version.dll")));
+    }
+
+    [Fact]
+    public void RequiresBothPinnedLegacyBytesAndVerifiedGameFilesForAutomaticRestore()
+    {
+        using var game = PersistentGameTests.NewRecordGame();
+        var backup = new GameFileBackup(game.Root);
+        string statePath = WriteLegacyInventory(game, backup, "completed");
+        string proxy = Path.Combine(game.Root, "version.dll");
+        string assembly = Path.Combine(game.Root, "GameAssembly.dll");
+
+        game.Write("GameAssembly.dll", [62]);
+        var conflict = Assert.Throws<IOException>(() => backup.MigrateLegacyInstallation());
+        Assert.Contains("GameAssembly.dll", conflict.Message);
+        Assert.Equal(BundledNativeBootstrap.NativeDllSha256, FileOps.Hash(proxy));
+        Assert.Equal(new byte[] { 62 }, File.ReadAllBytes(assembly));
+
+        game.Write("version.dll", [64]);
+        var state = JsonNode.Parse(File.ReadAllText(statePath))!;
+        state["moddedValues"]!["version.dll"] = FileOps.Hash(proxy);
+        File.WriteAllText(statePath, state.ToJsonString());
+        Assert.Empty(backup.GetOwnedProxyPaths(new string('a', 64)));
+        Assert.Throws<IOException>(() => backup.MigrateLegacyInstallation());
+        Assert.Equal(new byte[] { 64 }, File.ReadAllBytes(proxy));
+        Assert.Equal(new byte[] { 62 }, File.ReadAllBytes(assembly));
+    }
+
+    [Fact]
+    public void WinHttpInstallResumesWithPinnedBytesAndStillRestoresTheOriginalAbsence()
+    {
+        using var game = PersistentGameTests.NewRecordGame();
+        var backup = new GameFileBackup(game.Root);
+        backup.Create();
+        game.Write(".modlaunch/bootstrap.bin", [19, 24]);
+        string bootstrap = Path.Combine(game.Root, ".modlaunch/bootstrap.bin");
+        string hash = FileOps.Hash(bootstrap);
+        const string companionFile = "SL-AC.dll";
+        string companionHash = FileOps.Hash(Path.Combine(game.Root, companionFile));
+        game.Write(".modlaunch/backup/" + companionFile, game.Originals[companionFile]);
+        string statePath = Path.Combine(game.Root, ".modlaunch/backup-state.json");
+        var state = JsonNode.Parse(File.ReadAllText(statePath))!;
+        state["schema"] = 3;
+        state["hashes"]![companionFile] = companionHash;
+        state["hashes"]![GameFileContract.BootConfigPath] = null;
+        state["hashes"]![GameFileBackup.ProxyPath] = null;
+        state["write"] = new JsonObject
+        {
+            ["kind"] = "install",
+            ["before"] = new JsonObject { [GameFileBackup.ProxyPath] = null, [companionFile] = companionHash, [GameFileContract.BootConfigPath] = null },
+            ["after"] = new JsonObject { [GameFileBackup.ProxyPath] = hash, [companionFile] = null, [GameFileContract.BootConfigPath] = null }
+        };
+        File.WriteAllText(statePath, state.ToJsonString());
+
+        string proxy = Path.Combine(game.Root, GameFileBackup.ProxyPath);
+        game.Write(GameFileBackup.ProxyPath, [37]);
+        Assert.Empty(backup.GetOwnedProxyPaths(hash));
+        Assert.Throws<IOException>(() => backup.RecoverInstallation(() => bootstrap));
+        Assert.Equal(new byte[] { 37 }, File.ReadAllBytes(proxy));
+        File.Delete(proxy);
+
+        backup.RecoverInstallation(() => bootstrap);
+        Assert.Equal(hash, FileOps.Hash(proxy));
+        Assert.Contains(GameFileBackup.ProxyPath, backup.GetOwnedProxyPaths(hash));
+        Assert.True(backup.Restore(_ => throw new InvalidOperationException("Expected a known alpha proxy.")));
+        Assert.False(File.Exists(proxy));
+    }
+
+    private static string WriteLegacyInventory(TestGame game, GameFileBackup backup, string phase)
+    {
+        backup.Create();
+        DirectoryInfo? repo = new DirectoryInfo(AppContext.BaseDirectory);
+        while (repo != null && !File.Exists(Path.Combine(repo.FullName, "SCPSL-ModLaunch.sln"))) repo = repo.Parent;
+        Assert.NotNull(repo);
+        File.Copy(Path.Combine(repo!.FullName, "vendor", "native-bootstrap-pr13", "version.dll"), Path.Combine(game.Root, "version.dll"));
+
+        game.Write("GameAssembly.dll", [25]);
+        string statePath = Path.Combine(game.Root, ".modlaunch", "backup-state.json");
+        var state = JsonNode.Parse(File.ReadAllText(statePath))!;
+        var hashes = state["hashes"]!;
+        const string assembly = "GameAssembly.dll";
+        const string legacyProxy = "version.dll";
+        const string companionFile = "SL-AC.dll";
+        string companionHash = FileOps.Hash(Path.Combine(game.Root, companionFile));
+        game.Write(".modlaunch/backup/" + companionFile, game.Originals[companionFile]);
+        hashes[companionFile] = companionHash;
+        hashes[GameFileContract.BootConfigPath] = null;
+        hashes[legacyProxy] = null;
+        string legacyHash = BundledNativeBootstrap.NativeDllSha256;
+        var modded = new JsonObject { [assembly] = FileOps.Hash(Path.Combine(game.Root, assembly)) };
+        state["moddedValues"] = modded;
+
+        switch (phase)
+        {
+            case "completed":
+                modded[legacyProxy] = legacyHash;
+                break;
+            case "install":
+                state["write"] = new JsonObject
+                {
+                    ["kind"] = "install",
+                    ["before"] = new JsonObject { [legacyProxy] = null, [companionFile] = companionHash, [GameFileContract.BootConfigPath] = null },
+                    ["after"] = new JsonObject { [legacyProxy] = legacyHash, [companionFile] = null, [GameFileContract.BootConfigPath] = null }
+                };
+                break;
+            case "restore":
+                state["write"] = new JsonObject
+                {
+                    ["kind"] = "restore",
+                    ["before"] = new JsonObject { [legacyProxy] = legacyHash, [assembly] = modded[assembly]!.GetValue<string>() },
+                    ["after"] = new JsonObject { [legacyProxy] = null, [assembly] = hashes[assembly]!.GetValue<string>() }
+                };
+                game.Write(assembly, game.Originals[assembly]);
+                break;
+        }
+        File.WriteAllText(statePath, state.ToJsonString());
+        return statePath;
     }
 
     [Fact]

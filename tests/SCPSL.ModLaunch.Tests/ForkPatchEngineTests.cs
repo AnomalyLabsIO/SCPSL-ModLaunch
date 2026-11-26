@@ -361,6 +361,72 @@ public sealed class ForkPatchEngineTests
         Assert.True(result.MetadataNormalizedForParser);
     }
 
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("matching-build-type")]
+    [InlineData("baseline")]
+    [InlineData("engine")]
+    [InlineData("definition")]
+    [InlineData("profile")]
+    [InlineData("game-version")]
+    [InlineData("unity")]
+    [InlineData("metadata-version")]
+    [InlineData("missing-configured")]
+    [InlineData("wrong-configured-index")]
+    [InlineData("wrong-configured-method")]
+    [InlineData("unexpected-build-type")]
+    [InlineData("wrong-build-type-byte")]
+    public void PatchRecordMustDescribeTheVerifiedPatchInputsAndOutcomes(string condition)
+    {
+        using var fixture = new ReportFixture();
+        fixture.Report["profile"] = "14.1.0 - Current";
+        const string engine = "3.0.0+selected";
+        string definitionHash = new('b', 64);
+        string baselineHash = fixture.Originals["GameAssembly.dll"];
+        var payload = PatchRecordFixture.Record(baselineHash, engine, definitionHash, "14.2.8");
+        payload["profile"] = "14.1.0 - Current";
+        payload["unityVersion"] = "6000.0.43f1";
+        payload["metadataVersion"] = 31;
+        var manifestObject = JsonNode.Parse(Manifest)!;
+        var patches = payload["patches"]!.AsArray();
+        switch (condition)
+        {
+            case "baseline": payload["baseDllSha256"] = new string('a', 64); break;
+            case "engine": payload["modPatchVersion"] = "3.0.0+different"; break;
+            case "definition": payload["patchInfoSha256"] = new string('c', 64); break;
+            case "profile": payload["profile"] = "Some other profile"; break;
+            case "game-version": payload["gameVersion"] = "14.2.9"; break;
+            case "unity": payload["unityVersion"] = "6000.4.11f1"; break;
+            case "metadata-version": payload["metadataVersion"] = 39; break;
+            case "missing-configured": patches.Clear(); break;
+            case "wrong-configured-index": patches[0]!["writes"]![0]!["patchMethodIndex"] = 1; break;
+            case "wrong-configured-method": patches[0]!["method"] = "Fixture$$Other"; break;
+            case "matching-build-type":
+            case "wrong-build-type-byte":
+                var profile = manifestObject["versionRanges"]![0]!;
+                profile["buildTypeOverride"] = condition == "matching-build-type" ? 0 : 1;
+                profile["methods"]!["gameVersionMethod"] = new JsonObject { ["name"] = "Fixture$$Version" };
+                goto case "unexpected-build-type";
+            case "unexpected-build-type":
+                patches.Add(JsonNode.Parse("""
+                    {"method":"Fixture$$Version","writes":[{"source":"buildTypeOverride","fileOffset":32,
+                    "beforeHex":"01","afterHex":"00","verified":true}]}
+                    """));
+                break;
+        }
+        byte[] image = PatchRecordFixture.Create(payload.ToJsonString());
+        image[32] = 0;
+        fixture.Game.Write("GameAssembly.dll", image);
+        var record = GameAssemblyPatchRecord.Read(Path.Combine(fixture.Game.Root, "GameAssembly.dll"))!;
+        using var report = JsonDocument.Parse(fixture.Report.ToJsonString());
+        using var manifest = JsonDocument.Parse(manifestObject.ToJsonString());
+        void Validate() => ForkPatchEngine.ValidatePatchRecord(record, report.RootElement, manifest.RootElement,
+            engine, definitionHash, baselineHash);
+
+        if (condition is "valid" or "matching-build-type") Validate();
+        else Assert.Throws<InvalidDataException>(Validate);
+    }
+
     [Fact]
     public void AlreadyCorrectBundleVersionRequiresNoReportedChangeAndKeepsItsOutputIdentity()
     {

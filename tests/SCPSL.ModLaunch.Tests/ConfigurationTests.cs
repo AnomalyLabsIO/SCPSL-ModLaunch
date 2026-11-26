@@ -33,7 +33,7 @@ public sealed class ConfigurationTests
         Assert.Equal(game.Root, info.WorkingDirectory);
         Assert.False(info.UseShellExecute);
         Assert.Equal(game.Stage, info.Environment["DOTNET_ROOT"]);
-        Assert.Contains("version=n,b", info.Environment["WINEDLLOVERRIDES"]);
+        Assert.Contains("winhttp=n,b", info.Environment["WINEDLLOVERRIDES"]);
         Assert.Equal(inheritedRoot, Environment.GetEnvironmentVariable("DOTNET_ROOT"));
         Assert.Equal(inheritedOverrides, Environment.GetEnvironmentVariable("WINEDLLOVERRIDES"));
     }
@@ -61,11 +61,28 @@ public sealed class ConfigurationTests
         Assert.Equal("retained", config.GetSubTable("other").GetString("my_value"));
         Assert.Equal("retained too", config.GetSubTable("mono").GetString("search_path"));
         Assert.Equal(Path.GetDirectoryName(runtime.HostFxrPath), config.GetSubTable("loader").GetString("hostfxr_path_override"));
-        Assert.True(config.GetSubTable("unityengine").GetBoolean("force_offline_generation"));
+        Assert.False(config.ContainsKey("unityengine"));
         Assert.Contains("hide_console = false", first);
         Assert.DoesNotContain("hostfxr_path_override = 'old'", first);
         LoaderConfig.Update(path, runtime);
         Assert.Equal(first, File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void AlphaMigrationResetsOnlyTheLegacyOfflineGenerationSetting()
+    {
+        using var game = new TestGame();
+        string path = Path.Combine(game.Root, "UserData", "Loader.cfg");
+        File.WriteAllText(path, "[unityengine]\nforce_offline_generation = true # existing\nother = 'retained'\n");
+        var runtime = new HostRuntimeInfo(game.Root, Path.Combine(game.Root, "hostfxr.dll"), new Version(6, 0, 36));
+
+        LoaderConfig.Update(path, runtime);
+        Assert.True(TomlParser.ParseFile(path).GetSubTable("unityengine").GetBoolean("force_offline_generation"));
+        LoaderConfig.Update(path, runtime, migrateLegacyOfflineSetting: true);
+        var section = TomlParser.ParseFile(path).GetSubTable("unityengine");
+        Assert.False(section.GetBoolean("force_offline_generation"));
+        Assert.Equal("retained", section.GetString("other"));
+        Assert.Contains("# existing", File.ReadAllText(path));
     }
 
     [Fact]

@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <Compile Include="../../vendor/ModPatch/ModPatchResourceReader.cs" Link="ModPatch/ModPatchResourceReader.cs" />
     <PackageReference Include="Samboy063.Tomlet" Version="5.0.1" />
     <InternalsVisibleTo Include="SCPSL.ModLaunch.Tests" />
     <InternalsVisibleTo Include="SCPSL-ModLaunch.ModPatch.Headless" />

@@ -102,7 +102,8 @@ internal static class Program
 
                 var settings = ModLaunchSettings.Load(root);
                 bool checkForUpdates = arguments.CheckForUpdates ?? settings.CheckForUpdates;
-                if (!arguments.Patch && settings.MelonLoaderVersion != PersistentTools.MelonVersion)
+                bool migrateMelonSetting = settings.MelonLoaderVersion == "0.7.3";
+                if (!arguments.Patch && !migrateMelonSetting && settings.MelonLoaderVersion != PersistentTools.MelonVersion)
                     throw new InvalidDataException($"Set melonLoaderVersion to {PersistentTools.MelonVersion} in .modlaunch/settings.json.");
                 using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
                 http.DefaultRequestHeaders.UserAgent.ParseAdd("SCPSL-ModLaunch/" + launcherVersion.ToString(3));
@@ -117,6 +118,11 @@ internal static class Program
                 {
                     Log("In-place Patch complete. Launch will complete the loader installation.");
                     return 0;
+                }
+                if (migrateMelonSetting && File.Exists(FileOps.SafePath(cache, "settings.json")))
+                {
+                    settings.MelonLoaderVersion = PersistentTools.MelonVersion;
+                    settings.Save(root);
                 }
 
                 LauncherUpdater? updater = null;

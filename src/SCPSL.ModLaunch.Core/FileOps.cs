@@ -8,6 +8,11 @@ public static class FileOps
     public static string Hash(string path)
     {
         using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Hash(input);
+    }
+
+    internal static string Hash(Stream input)
+    {
         using var algorithm = SHA256.Create();
         return Convert.ToHexString(algorithm.ComputeHash(input));
     }

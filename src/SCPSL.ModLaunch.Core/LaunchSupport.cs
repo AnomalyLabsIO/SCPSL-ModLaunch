@@ -87,16 +87,16 @@ public static class GameArguments
         psi.Environment["DOTNET_ROOT"] = dotnetRoot;
         psi.Environment.TryGetValue("WINEDLLOVERRIDES", out string? existingOverrides);
         string[] overrides = (existingOverrides ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries);
-        // Split grouped override names so replacing version preserves the remaining names.
+        // Split grouped override names so replacing winhttp preserves the remaining names.
         var preserved = new List<string>();
         foreach (string rule in overrides)
         {
             string[] parts = rule.Split('=', 2);
             if (parts.Length != 2) { preserved.Add(rule); continue; }
-            string[] names = parts[0].Split(',').Where(n => !n.Trim().TrimStart('*').Equals("version", StringComparison.OrdinalIgnoreCase)).ToArray();
+            string[] names = parts[0].Split(',').Where(n => !n.Trim().TrimStart('*').Equals("winhttp", StringComparison.OrdinalIgnoreCase)).ToArray();
             if (names.Length != 0) preserved.Add(string.Join(',', names) + "=" + parts[1]);
         }
-        preserved.Add("version=n,b");
+        preserved.Add("winhttp=n,b");
         psi.Environment["WINEDLLOVERRIDES"] = string.Join(';', preserved);
         return psi;
     }
@@ -107,15 +107,15 @@ public static class LoaderConfig
     public static void Update(string path, string dotnetRoot)
         => Update(path, HostRuntime.ResolveFromRoot(dotnetRoot));
 
-    public static void Update(string path, HostRuntimeInfo runtime)
+    public static void Update(string path, HostRuntimeInfo runtime, bool migrateLegacyOfflineSetting = false)
     {
         FileOps.RejectLink(path);
         TomlDocument document = File.Exists(path) ? TomlParser.ParseFile(path) : new TomlParser().Parse("");
         Set(document, "console", "hide_console", TomlBoolean.False);
-        // ModLaunch provisions the required packages before process start. The stock
-        // generator should use them without a separate metadata lookup at startup.
-        Set(document, "unityengine", "force_offline_generation", TomlBoolean.True);
-        // MelonLoader 0.7.3 expands a DLL override back to the runtime root, then loads
+        if (migrateLegacyOfflineSetting && document.TryGetValue("unityengine", out var value) && value is TomlTable engine &&
+            engine.TryGetValue("force_offline_generation", out var offline) && offline is TomlBoolean { Value: true })
+            Set(document, "unityengine", "force_offline_generation", TomlBoolean.False);
+        // MelonLoader expands a DLL override back to the runtime root, then loads
         // the first hostfxr it finds. Limit that scan to the selected .NET 6 version
         // so older side-by-side hosts cannot trigger a runtime install/download.
         string hostFxrDirectory = Path.GetDirectoryName(runtime.HostFxrPath)

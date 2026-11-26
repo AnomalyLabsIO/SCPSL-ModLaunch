@@ -1,4 +1,6 @@
 * text=auto eol=lf
 *.dll binary
 *.exe binary
+*.tpk binary
 *.zip binary
+vendor/ModPatch/ModPatchResourceReader.cs -text

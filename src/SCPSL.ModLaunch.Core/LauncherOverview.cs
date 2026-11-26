@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
@@ -20,12 +21,63 @@ public sealed record LauncherOverview(string GameDirectory, string? GameVersion,
     };
 }
 
+public sealed record LauncherInstallationOverview(string GameDirectory, string PatchState, string? GameVersion,
+    string? MelonLoaderVersion, string? ModPatchVersion, bool HasBackup, bool HasLegacySession, IReadOnlyList<string> Details);
+
 /// <summary>Reads existing preparation/session evidence without preparing, patching, or reorganizing files.</summary>
 public static class LauncherInspection
 {
     public static LauncherOverview Inspect(string gameDirectory) => InspectCore(gameDirectory, null);
 
     internal static LauncherOverview Inspect(string gameDirectory, string expectedMelonHash) => InspectCore(gameDirectory, expectedMelonHash);
+
+    public static LauncherInstallationOverview InspectInstallation(string gameDirectory)
+    {
+        string root = Path.GetFullPath(gameDirectory);
+        var details = new List<string>();
+        string patchState = "Unavailable";
+        string? gameVersion = null;
+        bool hasBackup = false, hasLegacySession = false;
+        var backup = new GameFileBackup(root);
+        try
+        {
+            string journal = FileOps.SafePath(root, ".modlaunch/session.json");
+            hasLegacySession = File.Exists(journal) || Directory.Exists(journal);
+            if (hasLegacySession)
+            {
+                patchState = "Legacy session pending";
+                details.Add("Restore the pending session with the previous launcher.");
+                if (File.Exists(journal) && Inspect(root) is { IsActive: true } legacy)
+                    gameVersion = legacy.GameVersion;
+            }
+            else
+            {
+                (hasBackup, patchState, gameVersion) = backup.InspectPatch();
+                if (patchState == "Patched" && gameVersion == null)
+                    details.Add("The game version will be recorded the next time ModPatch runs.");
+            }
+        }
+        catch (Exception error) when (IsInspectionFailure(error))
+        {
+            details.Add("Patch state unavailable. " + error.Message);
+            try { hasBackup = backup.IsAvailable(); }
+            catch (Exception backupError) when (IsInspectionFailure(backupError)) { }
+        }
+
+        return new(root, patchState, gameVersion,
+            ReadVersion("MelonLoader", ReadMelonVersion), ReadVersion("ModPatch", ReadModPatchVersion),
+            hasBackup, hasLegacySession, details.AsReadOnly());
+
+        string? ReadVersion(string tool, Func<string, string?> read)
+        {
+            try { return read(root); }
+            catch (Exception error) when (IsInspectionFailure(error))
+            {
+                details.Add(tool + " version unavailable. " + error.Message);
+                return null;
+            }
+        }
+    }
 
     private static LauncherOverview InspectCore(string gameDirectory, string? expectedMelonHash)
     {
@@ -133,6 +185,17 @@ public static class LauncherInspection
             return version.Revision == 0 ? version.ToString(3) : version.ToString();
         }
         catch (BadImageFormatException) { return "Unknown"; }
+    }
+
+    private static string? ReadModPatchVersion(string root)
+    {
+        string path = FileOps.SafePath(root, ".modlaunch/tools/ModPatch/" + ModPatchBundle.Executable);
+        if (!File.Exists(path)) return null;
+        // The installed tool is a single-file apphost. Its version resource reflects the
+        // executable on disk, including the bundled engine with no release tag in its origin.
+        string? fileVersion = FileVersionInfo.GetVersionInfo(path).FileVersion;
+        return Version.TryParse(fileVersion, out var version) && version.Build >= 0
+            ? version.ToString(version.Revision > 0 ? 4 : 3) : null;
     }
 
     private static bool IsInspectionFailure(Exception error) => error is IOException or UnauthorizedAccessException or

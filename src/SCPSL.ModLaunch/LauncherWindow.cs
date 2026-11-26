@@ -4,18 +4,44 @@ namespace SCPSL.ModLaunch;
 
 internal sealed class LauncherWindow : Form
 {
+    private static readonly (string Header, int Width, Func<ModEntry, string?> GetText) SupportedVersionColumn =
+        ("Supported Game Version", 178, entry => entry.Metadata.SupportedGameVersion);
+    private static readonly (string Header, int Width, Func<ModEntry, string?> GetText)[] ModColumns =
+    [
+        ("Name", 155, entry => string.IsNullOrWhiteSpace(entry.Metadata.MelonName) ? entry.Name : entry.Metadata.MelonName),
+        ("Version", 80, entry => entry.Metadata.MelonVersion),
+        SupportedVersionColumn,
+        ("File", 117, entry => entry.Name)
+    ];
+    private static readonly int SupportedVersionIndex = Array.IndexOf(ModColumns, SupportedVersionColumn);
+
     private readonly string root;
+    private readonly Font emphasisFont;
     private readonly List<Label> mutedLabels = [];
     private readonly ThemeToggleButton themeToggle = new() { Size = new Size(36, 36), Margin = Padding.Empty, Anchor = AnchorStyles.Top | AnchorStyles.Right };
-    private readonly ToolTip themeToolTip = new();
+    private readonly ToolTip toolTip = new();
     private LauncherTheme theme;
-    private readonly Label details = new() { AutoSize = true };
+    private readonly TableLayoutPanel summary = new()
+    {
+        AutoSize = true, Dock = DockStyle.Top, ColumnCount = 6, RowCount = 6,
+        Padding = new Padding(12, 10, 12, 10), Margin = new Padding(0, 0, 0, 12)
+    };
+    private readonly Label patchStateValue = new() { Text = "Checking…" };
+    private readonly Label gameVersionValue = new() { Text = "—" };
+    private readonly Label melonVersionValue = new() { Text = "—" };
+    private readonly Label modPatchVersionValue = new() { Text = "—" };
+    private readonly Label details = new() { AutoSize = true, Visible = false };
     private readonly Label modCount = new() { AutoSize = true, Text = "Checking mods…" };
-    private readonly CheckedListBox mods = new() { Dock = DockStyle.Fill, CheckOnClick = true, IntegralHeight = false, BorderStyle = BorderStyle.FixedSingle, HorizontalScrollbar = true, AccessibleName = "Detected MelonLoader mods" };
+    private readonly ListView mods = new()
+    {
+        Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true, FullRowSelect = true, MultiSelect = false,
+        HeaderStyle = ColumnHeaderStyle.Nonclickable, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Detected MelonLoader mods"
+    };
     private readonly CheckBox checkUpdates = new() { Text = "Check for updates", Checked = true, AutoSize = true, FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat, UseVisualStyleBackColor = SystemInformation.HighContrast, Margin = new Padding(0, 10, 0, 14) };
     private readonly ThemeButton launch = ActionButton("Launch", "Launch game");
     private readonly Button prepare = ActionButton("Patch", "Back up game files and patch this installation");
     private readonly Button restore = ActionButton("Restore originals", "Restore original game files");
+    private string? currentGameVersion;
     private bool hasBackup;
     private bool legacySession;
     private bool updatingMods;
@@ -35,18 +61,20 @@ internal sealed class LauncherWindow : Form
         {
             checkUpdates.Enabled = false;
             details.Text = "Cannot read launcher settings. " + ex.Message;
+            details.Visible = true;
         }
         Text = "SCPSL ModLaunch";
         using (var iconStream = typeof(LauncherWindow).Assembly.GetManifestResourceStream("SCPSL.ModLaunch.Icon.ico")!)
         using (var icon = new Icon(iconStream)) Icon = (Icon)icon.Clone();
         Font = new Font("Segoe UI", 10f);
-        launch.Font = new Font(Font, FontStyle.Bold);
+        emphasisFont = new Font(Font, FontStyle.Bold);
+        launch.Font = emphasisFont;
         launch.MinimumSize = new Size(112, 40);
         launch.TextImageRelation = TextImageRelation.ImageBeforeText;
         launch.AccessibleDescription = "Start SCP: Secret Laboratory with mods. Main launcher action.";
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(576, 570);
-        ClientSize = new Size(560, 600);
+        MinimumSize = new Size(612, 570);
+        ClientSize = new Size(596, 600);
         AutoScaleMode = AutoScaleMode.Dpi;
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20), ColumnCount = 1, RowCount = 7 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -63,14 +91,15 @@ internal sealed class LauncherWindow : Form
         header.Controls.Add(new Label { Text = "SCPSL ModLaunch", Font = new Font(Font.FontFamily, 21f, FontStyle.Bold), AutoSize = true, Margin = Padding.Empty }, 0, 0);
         header.Controls.Add(themeToggle, 1, 0);
         layout.Controls.Add(header, 0, 0);
-        var directoryLabel = new Label { Text = root, AutoSize = false, Height = 34, Dock = DockStyle.Top, AutoEllipsis = true, Margin = new Padding(0, 0, 0, 14), AccessibleName = "Game directory" };
-        layout.Controls.Add(directoryLabel, 0, 1);
-        mutedLabels.AddRange([directoryLabel, details]);
-        details.Margin = new Padding(0, 0, 0, 16);
+        ConfigureSummary();
+        layout.Controls.Add(summary, 0, 1);
+        mutedLabels.Add(details);
+        details.Margin = new Padding(0, 0, 0, 12);
         layout.Controls.Add(details, 0, 2);
-        modCount.Font = new Font(Font, FontStyle.Bold);
+        modCount.Font = emphasisFont;
         modCount.Margin = new Padding(0, 0, 0, 8);
         layout.Controls.Add(modCount, 0, 3);
+        foreach (var column in ModColumns) mods.Columns.Add(column.Header, column.Width);
         layout.Controls.Add(mods, 0, 4);
         layout.Controls.Add(checkUpdates, 0, 5);
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true, Margin = Padding.Empty };
@@ -109,10 +138,20 @@ internal sealed class LauncherWindow : Form
             {
                 const string message = "This theme could not be saved and applies only to this window.";
                 themeToggle.AccessibleDescription = message;
-                themeToolTip.SetToolTip(themeToggle, themeToggle.AccessibleName + Environment.NewLine + message);
+                toolTip.SetToolTip(themeToggle, themeToggle.AccessibleName + Environment.NewLine + message);
             }
         };
         mods.ItemCheck += ChangeMod;
+        mods.MouseClick += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left || busy) return;
+            var hit = mods.HitTest(e.Location);
+            if (hit.Item is { } item && !hit.Location.HasFlag(ListViewHitTestLocations.StateImage))
+                item.Checked = !item.Checked;
+        };
+        mods.DrawColumnHeader += DrawModColumnHeader;
+        mods.DrawItem += (_, e) => e.DrawDefault = true;
+        mods.DrawSubItem += (_, e) => e.DrawDefault = true;
         Shown += async (_, _) => await RefreshAsync();
         // Read-only inspection must not prevent closing the window; an in-flight rename must finish.
         FormClosing += (_, e) => { if (changingMod) e.Cancel = true; };
@@ -124,12 +163,52 @@ internal sealed class LauncherWindow : Form
     {
         if (disposing)
         {
-            themeToolTip.Dispose();
+            toolTip.Dispose();
             var image = launch.Image;
             launch.Image = null;
             image?.Dispose();
         }
         base.Dispose(disposing);
+        if (disposing) emphasisFont?.Dispose();
+    }
+
+    private void ConfigureSummary()
+    {
+        for (int column = 0; column < summary.ColumnCount; column++)
+            summary.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / summary.ColumnCount));
+        for (int row = 0; row < summary.RowCount; row++)
+            summary.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var directory = new Label { Text = root };
+        var launcherVersion = typeof(LauncherWindow).Assembly.GetName().Version;
+        var launcherVersionValue = new Label { Text = launcherVersion?.ToString(launcherVersion.Revision > 0 ? 4 : 3) ?? "—" };
+        AddField("Current directory", directory, 0, 0, 6);
+        toolTip.SetToolTip(directory, root);
+        AddField("Patch state", patchStateValue, 0, 2, 3);
+        AddField("Game version", gameVersionValue, 3, 2, 3);
+        AddField("MelonLoader", melonVersionValue, 0, 4, 2);
+        AddField("ModPatch", modPatchVersionValue, 2, 4, 2);
+        AddField("ModLaunch", launcherVersionValue, 4, 4, 2);
+
+        void AddField(string name, Label value, int column, int row, int width)
+        {
+            var label = new Label
+            {
+                Text = name, AutoSize = true, Margin = new Padding(0, row == 0 ? 0 : 8, 8, 0)
+            };
+            mutedLabels.Add(label);
+            value.AutoEllipsis = true;
+            value.Font = emphasisFont;
+            value.AccessibleName = name;
+            value.UseMnemonic = false;
+            value.Dock = DockStyle.Top;
+            value.Height = emphasisFont.Height + 2;
+            value.Margin = new Padding(0, 1, 8, 0);
+            summary.Controls.Add(label, column, row);
+            summary.SetColumnSpan(label, width);
+            summary.Controls.Add(value, column, row + 1);
+            summary.SetColumnSpan(value, width);
+        }
     }
 
     private void ApplyTheme()
@@ -138,23 +217,26 @@ internal sealed class LauncherWindow : Form
         SuspendLayout();
         try
         {
-            ApplyColors(this);
+            ApplyColors(this, palette.Window);
             foreach (var label in mutedLabels) label.ForeColor = palette.MutedText;
             mods.BackColor = palette.Control;
+            mods.OwnerDraw = theme == LauncherTheme.Dark && !SystemInformation.HighContrast;
+            foreach (ListViewItem item in mods.Items) ApplyCompatibilityStyle(item, palette);
             ApplyLaunchStyle();
             checkUpdates.FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat;
             checkUpdates.UseVisualStyleBackColor = SystemInformation.HighContrast;
             themeToggle.ShowSun = theme == LauncherTheme.Dark;
             themeToggle.AccessibleName = themeToggle.ShowSun ? "Switch to light theme" : "Switch to dark theme";
             themeToggle.AccessibleDescription = "Change the launcher theme and remember the selection.";
-            themeToolTip.SetToolTip(themeToggle, themeToggle.AccessibleName);
+            toolTip.SetToolTip(themeToggle, themeToggle.AccessibleName);
         }
         finally { ResumeLayout(); }
         Invalidate(true);
 
-        void ApplyColors(Control control)
+        void ApplyColors(Control control, Color background)
         {
-            control.BackColor = palette.Window;
+            if (control == summary) background = palette.Control;
+            control.BackColor = background;
             control.ForeColor = palette.Text;
             if (control is ThemeButton button)
             {
@@ -167,8 +249,38 @@ internal sealed class LauncherWindow : Form
                 button.FlatAppearance.MouseOverBackColor = palette.Hover;
                 button.FlatAppearance.MouseDownBackColor = palette.Pressed;
             }
-            foreach (Control child in control.Controls) ApplyColors(child);
+            foreach (Control child in control.Controls) ApplyColors(child, background);
         }
+    }
+
+    private void ApplyCompatibilityStyle(ListViewItem item, ThemePalette palette)
+    {
+        if (item.Tag is not ModEntry entry) return;
+        var supportedVersion = item.SubItems[SupportedVersionIndex];
+        bool? compatible = entry.Metadata.SupportsGameVersion(currentGameVersion);
+        supportedVersion.ForeColor = compatible switch
+        {
+            true => palette.Compatible,
+            false => palette.Incompatible,
+            null => palette.Text
+        };
+        supportedVersion.Font = compatible == false ? emphasisFont : mods.Font;
+    }
+
+    private void DrawModColumnHeader(object? sender, DrawListViewColumnHeaderEventArgs e)
+    {
+        var palette = ThemePalette.For(theme);
+        using var background = new SolidBrush(palette.Window);
+        using var border = new Pen(palette.Border);
+        e.Graphics.FillRectangle(background, e.Bounds);
+        e.Graphics.DrawLine(border, e.Bounds.Left, e.Bounds.Bottom - 1, e.Bounds.Right - 1, e.Bounds.Bottom - 1);
+        e.Graphics.DrawLine(border, e.Bounds.Right - 1, e.Bounds.Top, e.Bounds.Right - 1, e.Bounds.Bottom - 1);
+
+        int inset = Math.Max(4, DeviceDpi / 16);
+        if (e.Bounds.Width <= 2 * inset) return;
+        var textBounds = Rectangle.Inflate(e.Bounds, -inset, 0);
+        TextRenderer.DrawText(e.Graphics, e.Header?.Text, e.Font, textBounds, palette.Text,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
     }
 
     private void ApplyLaunchStyle()
@@ -205,19 +317,43 @@ internal sealed class LauncherWindow : Form
         SetBusy(true);
         try
         {
-            string legacy = FileOps.SafePath(root, ".modlaunch/session.json");
-            legacySession = File.Exists(legacy) || Directory.Exists(legacy);
-            if (legacySession) details.Text = "Restore the pending session with the previous launcher.";
-            try { hasBackup = new GameFileBackup(root).IsAvailable(); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
-            { details.Text = "Backup unavailable. " + ex.Message; }
+            var overview = await Task.Run(() => LauncherInspection.InspectInstallation(root));
+            if (IsDisposed) return;
+            hasBackup = overview.HasBackup;
+            legacySession = overview.HasLegacySession;
+            currentGameVersion = overview.GameVersion;
+            patchStateValue.Text = overview.PatchState;
+            gameVersionValue.Text = currentGameVersion ?? "—";
+            melonVersionValue.Text = overview.MelonLoaderVersion ?? "—";
+            modPatchVersionValue.Text = overview.ModPatchVersion ?? "—";
+            details.Text = string.Join(Environment.NewLine, overview.Details.Prepend(details.Text).Where(line => line.Length != 0));
+            details.Visible = details.Text.Length != 0;
 
             var entries = await Task.Run(() => ModCatalog.Read(root));
             if (IsDisposed) return;
+            var palette = ThemePalette.For(theme);
             updatingMods = true;
-            mods.Items.Clear();
-            foreach (var entry in entries) mods.Items.Add(new ModItem(entry), entry.Enabled);
-            updatingMods = false;
+            mods.BeginUpdate();
+            try
+            {
+                mods.Items.Clear();
+                foreach (var entry in entries)
+                {
+                    var item = new ListViewItem(ModColumns.Select(column => column.GetText(entry) ?? string.Empty).ToArray())
+                    {
+                        Tag = entry,
+                        Checked = entry.Enabled,
+                        UseItemStyleForSubItems = false
+                    };
+                    ApplyCompatibilityStyle(item, palette);
+                    mods.Items.Add(item);
+                }
+            }
+            finally
+            {
+                mods.EndUpdate();
+                updatingMods = false;
+            }
             modListAvailable = true;
             UpdateModCount();
         }
@@ -231,22 +367,25 @@ internal sealed class LauncherWindow : Form
 
     private async void ChangeMod(object? sender, ItemCheckEventArgs e)
     {
-        if (updatingMods || busy || mods.Items[e.Index] is not ModItem item) return;
+        if (updatingMods) return;
         bool enabled = e.NewValue == CheckState.Checked;
         e.NewValue = e.CurrentValue;
-        int index = e.Index;
+        if (busy || mods.Items[e.Index] is not { Tag: ModEntry entry } item || enabled == entry.Enabled) return;
         changingMod = true;
         SetBusy(true);
         try
         {
-            // Let CheckedListBox finish its current ItemCheck event before updating the row.
+            // Let ListView finish its current check notification before updating the row.
             await Task.Yield();
-            var updated = await Task.Run(() => ModCatalog.SetEnabled(root, item.Entry, enabled));
+            var updated = await Task.Run(() => ModCatalog.SetEnabled(root, entry, enabled));
             if (IsDisposed) return;
             updatingMods = true;
-            mods.Items[index] = new ModItem(updated);
-            mods.SetItemChecked(index, updated.Enabled);
-            updatingMods = false;
+            try
+            {
+                item.Tag = updated;
+                item.Checked = updated.Enabled;
+            }
+            finally { updatingMods = false; }
             UpdateModCount();
         }
         catch (Exception ex)
@@ -266,7 +405,7 @@ internal sealed class LauncherWindow : Form
         restore.Enabled = !value && hasBackup && !legacySession;
     }
 
-    private void UpdateModCount() => modCount.Text = $"Mods   {mods.Items.Cast<ModItem>().Count(item => item.Entry.Enabled)} / {mods.Items.Count} enabled";
+    private void UpdateModCount() => modCount.Text = $"Mods   {mods.CheckedItems.Count} / {mods.Items.Count} enabled";
 
     private void SelectAction(GuiLaunchAction action)
     {
@@ -359,24 +498,21 @@ internal sealed class LauncherWindow : Form
         }
     }
 
-    private sealed record ThemePalette(Color Window, Color Control, Color Text, Color MutedText, Color Border, Color Hover, Color Pressed)
+    private sealed record ThemePalette(Color Window, Color Control, Color Text, Color MutedText, Color Border, Color Hover, Color Pressed,
+        Color Compatible, Color Incompatible)
     {
         internal static ThemePalette For(LauncherTheme theme)
         {
             if (SystemInformation.HighContrast)
                 return new(SystemColors.Window, SystemColors.Window, SystemColors.WindowText, SystemColors.WindowText,
-                    SystemColors.WindowText, SystemColors.Highlight, SystemColors.Highlight);
+                    SystemColors.WindowText, SystemColors.Highlight, SystemColors.Highlight, SystemColors.WindowText, SystemColors.WindowText);
             return theme == LauncherTheme.Dark
                 ? new(Color.FromArgb(24, 26, 31), Color.FromArgb(34, 37, 44), Color.FromArgb(235, 237, 242),
-                    Color.FromArgb(172, 180, 194), Color.FromArgb(87, 96, 112), Color.FromArgb(48, 54, 65), Color.FromArgb(61, 70, 85))
+                    Color.FromArgb(172, 180, 194), Color.FromArgb(87, 96, 112), Color.FromArgb(48, 54, 65), Color.FromArgb(61, 70, 85),
+                    Color.FromArgb(133, 217, 167), Color.FromArgb(255, 144, 153))
                 : new(Color.FromArgb(248, 249, 252), Color.White, Color.FromArgb(30, 34, 42),
-                    Color.FromArgb(88, 94, 104), Color.FromArgb(142, 150, 164), Color.FromArgb(231, 235, 242), Color.FromArgb(213, 220, 232));
+                    Color.FromArgb(88, 94, 104), Color.FromArgb(142, 150, 164), Color.FromArgb(231, 235, 242), Color.FromArgb(213, 220, 232),
+                    Color.FromArgb(22, 101, 52), Color.FromArgb(180, 35, 44));
         }
-    }
-
-    private sealed record ModItem(ModEntry Entry)
-    {
-        public override string ToString() => Entry.RelativePath.EndsWith(".DISABLED", StringComparison.OrdinalIgnoreCase)
-            ? Entry.RelativePath[..^9] : Entry.RelativePath;
     }
 }

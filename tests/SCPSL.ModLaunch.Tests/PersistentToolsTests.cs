@@ -13,36 +13,34 @@ public sealed class PersistentToolsTests
     private static readonly string Old = new('a', 40);
     private static readonly string New = new('b', 40);
     private const string Archive = "SCPSL.ModPatch.dotnet6.0.zip";
+    private const string ProductVersion = "3.1.0+5dcd2f8845a9a0010c228d341fc7272dd376542d";
 
     [Fact]
-    public async Task MissingMelonLoaderUsesOnlyThePinnedAssetAndNeverReplacesALocalArchive()
+    public void MissingMelonLoaderUsesOnlyTheBundledAssetAndNeverReplacesALocalArchive()
     {
         using var game = new TestGame();
         var repository = new DirectoryInfo(AppContext.BaseDirectory);
         while (repository != null && !File.Exists(Path.Combine(repository.FullName, "SCPSL-ModLaunch.sln")))
             repository = repository.Parent;
         Assert.NotNull(repository);
-        const string archive = "MelonLoader-0.7.3.x64.zip";
+        const string archive = PersistentTools.MelonArchive;
         string payload = Path.Combine(repository!.FullName, "vendor/MelonLoader", archive);
-        const string asset = "https://github.com/LavaGang/MelonLoader/releases/download/v0.7.3/MelonLoader.x64.zip";
-        using var handler = new Transport(uri =>
-        {
-            Assert.Equal(asset, uri.AbsoluteUri);
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(File.OpenRead(payload)) };
-        });
+        using var handler = new Transport(_ => throw new InvalidOperationException("Unexpected network request."));
         using var http = new HttpClient(handler);
-        var resolver = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), http, _ => null, _ => { });
-        string installed = await resolver.ResolveMelonArchiveAsync(default);
-        Assert.Equal(installed, await resolver.ResolveMelonArchiveAsync(default));
+        var resolver = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), http,
+            name => name == archive ? File.OpenRead(payload) : null, _ => { });
+        string installed = resolver.ResolveMelonArchive();
+        Assert.Equal(installed, resolver.ResolveMelonArchive());
         Assert.Equal(PersistentTools.MelonSha256, FileOps.Hash(installed));
+        Assert.Equal(PersistentTools.BootstrapSha256, FileOps.Hash(resolver.ResolveMelonBootstrap(installed)));
         File.WriteAllBytes(installed, [51]);
-        await Assert.ThrowsAsync<InvalidDataException>(() => resolver.ResolveMelonArchiveAsync(default));
+        Assert.Throws<InvalidDataException>(() => resolver.ResolveMelonArchive());
         Assert.Equal(new byte[] { 51 }, File.ReadAllBytes(installed));
-        Assert.Single(handler.Requests);
+        Assert.Empty(handler.Requests);
     }
 
     [Fact]
-    public async Task UpdatesOffUsesLocalEngineAndDefinitionAndRepairsOnlyMissingFiles()
+    public async Task UpdatesOffKeepsTheVerifiedEngineAndHashesTheExactLocalDefinitionBytes()
     {
         using var game = new TestGame();
         using var transport = new Transport(_ => throw new InvalidOperationException("Unexpected network request."));
@@ -51,17 +49,144 @@ public sealed class PersistentToolsTests
         var installed = await resolver.ResolvePatchAsync(false, _ => false, default);
         string engine = Path.Combine(installed.Directory, ModPatchBundle.Executable);
         string definition = Path.Combine(installed.Directory, ModPatchBundle.Manifest);
-        File.WriteAllText(engine, "local development engine");
-        File.WriteAllText(definition, Definition("locally tuned"));
+        string localDefinition = Definition("locally tuned") + "\r\n";
+        File.WriteAllText(definition, localDefinition);
         var edited = await resolver.ResolvePatchAsync(false, _ => false, default);
 
         Assert.NotEqual(installed.Fingerprint, edited.Fingerprint);
-        Assert.Equal("local development engine", File.ReadAllText(engine));
-        Assert.Equal(Definition("locally tuned"), File.ReadAllText(definition));
-        File.Delete(engine);
-        await resolver.ResolvePatchAsync(false, _ => false, default);
+        Assert.Equal(ProductVersion, edited.ModPatchVersion);
+        Assert.Equal(PersistentTools.Hash(Encoding.UTF8.GetBytes(localDefinition)), edited.PatchInfoSha256);
         Assert.Equal("packaged engine", File.ReadAllText(engine));
-        Assert.Equal(Definition("locally tuned"), File.ReadAllText(definition));
+        File.Delete(engine);
+        Assert.Equal(edited, await resolver.ResolvePatchAsync(false, _ => false, default));
+        Assert.Equal("packaged engine", File.ReadAllText(engine));
+        Assert.Equal(localDefinition, File.ReadAllText(definition));
+        Assert.Empty(transport.Requests);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OfflineMigrationReplacesAnUnusableEngineAndRetainsItInHistory(bool hasCapability)
+    {
+        using var game = new TestGame();
+        string localDefinition = Definition("local definition");
+        InstallTools(game, EnginePackage(Old, "installed engine", localDefinition, stampCapability: hasCapability));
+        string activeEngine = Path.Combine(game.Root, ".modlaunch/tools/ModPatch", ModPatchBundle.Executable);
+        string priorEngine = hasCapability ? "local executable override" : "installed engine";
+        File.WriteAllText(activeEngine, priorEngine);
+        using var transport = new Transport(_ => throw new InvalidOperationException("Unexpected network request."));
+        var resolver = Resolver(game, transport, EnginePackage(New, "bundled capable engine", Definition("bundled definition")));
+
+        var selected = await resolver.ResolvePatchAsync(false, _ => throw new InvalidOperationException(), default);
+
+        Assert.Equal("bundled capable engine", File.ReadAllText(activeEngine));
+        Assert.Equal(localDefinition, File.ReadAllText(Path.Combine(selected.Directory, ModPatchBundle.Manifest)));
+        Assert.Equal(Old, selected.DefinitionRevision);
+        Assert.Equal(priorEngine, File.ReadAllText(Path.Combine(game.Root, ".modlaunch/tools/.ModPatch-previous", ModPatchBundle.Executable)));
+        Assert.Empty(transport.Requests);
+    }
+
+    [Theory]
+    [InlineData(false, true, "bundled engine")]
+    [InlineData(true, false, "bundled engine")]
+    [InlineData(true, true, "online engine")]
+    public async Task OnlineMigrationPrefersTheCapableVerifiedRelease(bool stampCapability, bool validInventory, string expected)
+    {
+        using var game = new TestGame();
+        string localDefinition = Definition("legacy definition");
+        InstallTools(game, EnginePackage(Old, "legacy engine", localDefinition, stampCapability: false));
+        byte[] remote = EnginePackage(New, "online engine", Definition("online definition"), stampCapability, validInventory);
+        using var transport = new Transport(uri =>
+        {
+            if (uri.AbsolutePath.EndsWith("/releases/latest")) return Json(Release("v4.0.0", PersistentTools.Hash(remote)));
+            if (uri.AbsolutePath.EndsWith("/commits")) return Json(new[] { new { sha = Old } });
+            if (uri.AbsolutePath.EndsWith(Archive)) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(remote) };
+            throw new InvalidOperationException(uri.ToString());
+        });
+        var resolver = Resolver(game, transport, EnginePackage(New, "bundled engine", Definition("bundled definition")));
+
+        var selected = await resolver.ResolvePatchAsync(true, _ => throw new InvalidOperationException(), default);
+
+        Assert.Equal(expected, File.ReadAllText(Path.Combine(selected.Directory, ModPatchBundle.Executable)));
+        Assert.Equal(localDefinition, File.ReadAllText(Path.Combine(selected.Directory, ModPatchBundle.Manifest)));
+        Assert.Equal(Old, selected.DefinitionRevision);
+        Assert.Contains(transport.Requests, uri => uri.Host == "github.com");
+    }
+
+    [Fact]
+    public async Task OfflineMigrationUsesTheBundledDefinitionWhenTheLegacyDefinitionIsMissing()
+    {
+        using var game = new TestGame();
+        InstallTools(game, EnginePackage(Old, "legacy engine", Definition("missing legacy definition"), stampCapability: false));
+        File.Delete(Path.Combine(game.Root, ".modlaunch/tools/ModPatch", ModPatchBundle.Manifest));
+        string bundledDefinition = Definition("bundled definition");
+        using var transport = new Transport(_ => throw new InvalidOperationException("Unexpected network request."));
+        var resolver = Resolver(game, transport, EnginePackage(New, "bundled engine", bundledDefinition));
+
+        var selected = await resolver.ResolvePatchAsync(false, _ => throw new InvalidOperationException(), default);
+
+        Assert.Equal(bundledDefinition, File.ReadAllText(Path.Combine(selected.Directory, ModPatchBundle.Manifest)));
+        Assert.Equal(New, selected.DefinitionRevision);
+        Assert.Empty(transport.Requests);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(null, true)]
+    [InlineData("{", true)]
+    [InlineData("{\"schemaVersion\":1}", true)]
+    public async Task UnusableBundleReinstallsTheEngineAndRetainsTheDefinition(string? bundleContents, bool hasOrigin)
+    {
+        using var game = new TestGame();
+        using var transport = new Transport(_ => throw new InvalidOperationException("Unexpected network request."));
+        var previous = Resolver(game, transport, EnginePackage(Old, "prior engine", Definition("older definition")));
+        var installed = await previous.ResolvePatchAsync(false, _ => false, default);
+        string localDefinition = Definition("local definition");
+        File.WriteAllText(Path.Combine(installed.Directory, ModPatchBundle.Manifest), localDefinition);
+        string bundlePath = Path.Combine(installed.Directory, "bundle.json");
+        if (bundleContents == null) File.Delete(bundlePath);
+        else File.WriteAllText(bundlePath, bundleContents);
+        if (!hasOrigin) File.Delete(Path.Combine(installed.Directory, ".modlaunch-origin.json"));
+        var resolver = Resolver(game, transport, EnginePackage(New, "bundled engine", Definition("bundled definition")));
+
+        var selected = await resolver.ResolvePatchAsync(false, _ => throw new InvalidOperationException(), default);
+
+        Assert.Equal("bundled engine", File.ReadAllText(Path.Combine(selected.Directory, ModPatchBundle.Executable)));
+        Assert.Equal(localDefinition, File.ReadAllText(Path.Combine(selected.Directory, ModPatchBundle.Manifest)));
+        Assert.Equal(hasOrigin ? Old : New, selected.DefinitionRevision);
+        Assert.Equal("prior engine", File.ReadAllText(Path.Combine(game.Root, ".modlaunch/tools/.ModPatch-previous", ModPatchBundle.Executable)));
+        Assert.Empty(transport.Requests);
+    }
+
+    [Theory]
+    [InlineData(false, "bundled engine")]
+    [InlineData(true, "online engine")]
+    public async Task OfflineRepairUsesOnlyTheBundledOrTheExactCachedEngine(bool archiveCached, string expected)
+    {
+        using var game = new TestGame();
+        byte[] remote = EnginePackage(New, "online engine", Definition("online definition"));
+        string digest = PersistentTools.Hash(remote);
+        using var transport = new Transport(uri =>
+        {
+            if (uri.AbsolutePath.EndsWith("/releases/latest")) return Json(Release("v4.0.0", digest));
+            if (uri.AbsolutePath.EndsWith("/commits")) return Json(new[] { new { sha = Old } });
+            if (uri.AbsolutePath.Contains("/compare/")) return Json(new { status = "ahead" });
+            if (uri.AbsolutePath.EndsWith(Archive)) return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(remote) };
+            throw new InvalidOperationException(uri.ToString());
+        });
+        var resolver = Resolver(game, transport, EnginePackage(Old, "bundled engine", Definition("bundled definition")));
+        var selected = await resolver.ResolvePatchAsync(true, _ => throw new InvalidOperationException(), default);
+        string executable = Path.Combine(selected.Directory, ModPatchBundle.Executable);
+        Assert.Equal("online engine", File.ReadAllText(executable));
+        File.Delete(executable);
+        if (!archiveCached) File.Delete(Path.Combine(game.Root, ".modlaunch/downloads", $"ModPatch-{digest}.zip"));
+        transport.Requests.Clear();
+
+        var repaired = await resolver.ResolvePatchAsync(false, _ => throw new InvalidOperationException(), default);
+
+        Assert.Equal(expected, File.ReadAllText(executable));
+        Assert.Equal(selected.PatchInfoSha256, repaired.PatchInfoSha256);
         Assert.Empty(transport.Requests);
     }
 
@@ -88,7 +213,8 @@ public sealed class PersistentToolsTests
     public async Task DefinitionUpdatePromptsForALocalEditAndLeavesTheEngineAlone()
     {
         using var game = new TestGame();
-        string remoteDefinition = Definition("new upstream definition");
+        string remoteDefinition = "\uFEFF/* Upstream accepts comments and trailing commas. */\r\n" +
+            Definition("new upstream definition")[..^1] + ",}\r\n";
         using var transport = new Transport(uri =>
         {
             if (uri.AbsolutePath.EndsWith("/releases/latest")) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
@@ -101,7 +227,6 @@ public sealed class PersistentToolsTests
         var installed = await resolver.ResolvePatchAsync(false, _ => false, default);
         string engine = Path.Combine(installed.Directory, ModPatchBundle.Executable);
         string definition = Path.Combine(installed.Directory, ModPatchBundle.Manifest);
-        File.WriteAllText(engine, "local development engine");
         File.WriteAllText(definition, Definition("local edit"));
 
         await Assert.ThrowsAsync<IOException>(() => resolver.ResolvePatchAsync(true, message =>
@@ -114,8 +239,9 @@ public sealed class PersistentToolsTests
         Assert.Equal(Definition("local edit"), File.ReadAllText(definition));
         var updated = await resolver.ResolvePatchAsync(true, _ => true, default);
         Assert.Equal(New, updated.DefinitionRevision);
-        Assert.Equal(remoteDefinition, File.ReadAllText(definition));
-        Assert.Equal("local development engine", File.ReadAllText(engine));
+        Assert.Equal(Encoding.UTF8.GetBytes(remoteDefinition), File.ReadAllBytes(definition));
+        Assert.Equal(PersistentTools.Hash(Encoding.UTF8.GetBytes(remoteDefinition)), updated.PatchInfoSha256);
+        Assert.Equal("packaged engine", File.ReadAllText(engine));
         transport.Requests.Clear();
         await resolver.ResolvePatchAsync(true, _ => throw new InvalidOperationException(), default);
         Assert.DoesNotContain(transport.Requests, uri => uri.Host == "raw.githubusercontent.com");
@@ -159,7 +285,13 @@ public sealed class PersistentToolsTests
 
     private static PersistentTools Resolver(TestGame game, Transport transport, byte[] package) =>
         new(Path.Combine(game.Root, ".modlaunch"), new HttpClient(transport, disposeHandler: false),
-            name => name == Archive ? new MemoryStream(package) : null, _ => { });
+            name => name == Archive ? new MemoryStream(package) : null, _ => { }, _ => ProductVersion);
+
+    private static void InstallTools(TestGame game, byte[] package)
+    {
+        using var zip = new ZipArchive(new MemoryStream(package), ZipArchiveMode.Read);
+        zip.ExtractToDirectory(Path.Combine(game.Root, ".modlaunch/tools/ModPatch"));
+    }
 
     private static string Definition(string name) => JsonSerializer.Serialize(new
     {
@@ -170,7 +302,8 @@ public sealed class PersistentToolsTests
         }
     });
 
-    private static byte[] EnginePackage(string revision, string executable, string definition)
+    private static byte[] EnginePackage(string revision, string executable, string definition, bool stampCapability = true,
+        bool validInventory = true)
     {
         var files = new Dictionary<string, byte[]>
         {
@@ -182,9 +315,12 @@ public sealed class PersistentToolsTests
             SchemaVersion = 2, SourceRepository = ModPatchBundle.Repository, SourceRevision = revision,
             SourceSha256 = PersistentTools.Hash(files[ModPatchBundle.Executable]), TargetFramework = "net6.0-windows",
             RuntimeIdentifier = "win-x64", EntryPoint = ModPatchBundle.Executable, SelfContained = false,
-            SingleFile = true, Capabilities = [ModPatchBundle.BundleVersionCapability],
+            SingleFile = true, Capabilities = stampCapability
+                ? [ModPatchBundle.BundleVersionCapability, ModPatchBundle.PatchRecordCapability]
+                : [ModPatchBundle.BundleVersionCapability],
             Files = files.Select(item => new PreparedFile(item.Key, PersistentTools.Hash(item.Value))).ToList()
         };
+        if (!validInventory) files[ModPatchBundle.Executable] = Encoding.UTF8.GetBytes("mismatched executable");
         files.Add("bundle.json", JsonSerializer.SerializeToUtf8Bytes(identity, JsonDefaults.Options));
         using var output = new MemoryStream();
         using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))

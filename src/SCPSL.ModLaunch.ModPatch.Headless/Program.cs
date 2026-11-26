@@ -74,7 +74,8 @@ internal static class Program
         {
             bool patch = args[0] == "patch-live";
             string[] keys = patch
-                ? ["--game-dir", "--tool-dir", "--patch-revision", "--cache-dir", "--result"]
+                ? ["--game-dir", "--tool-dir", "--patch-revision", "--cache-dir", "--result", "--modpatch-version",
+                    "--patch-info-sha256", "--original-metadata"]
                 : ["--game-dir", "--runtime-dir", "--unity-version", "--metadata-version", "--cache-dir"];
             var options = ParseOptions(args, keys);
             string root = Path.GetFullPath(Required(options, "--game-dir"));
@@ -89,8 +90,15 @@ internal static class Program
                     RequireRegularFile(root, relative);
                 string tools = Path.GetFullPath(Required(options, "--tool-dir"));
                 string receipt = Path.GetFullPath(Required(options, "--result"));
+                string originalMetadata = Path.GetFullPath(Required(options, "--original-metadata"));
+                string originalRelative = Path.GetRelativePath(root, originalMetadata);
+                if (!originalRelative.Replace('\\', '/').StartsWith(".modlaunch/", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("The original metadata must be inside the ModLaunch backup workspace.");
+                RequireRegularFile(root, originalRelative);
+                var live = new ForkPatchEngine.LivePatch(tools, receipt, Required(options, "--modpatch-version"),
+                    Required(options, "--patch-info-sha256"), originalMetadata);
                 var game = await ForkPatchEngine.PrepareAsync(root, FileOps.SafePath(tools, ModPatchBundle.Manifest),
-                    Required(options, "--patch-revision"), tools, receipt);
+                    Required(options, "--patch-revision"), live);
                 FileOps.WriteJson(receipt, new PatchResult
                 {
                     GameVersion = game.GameVersion.ToString(),

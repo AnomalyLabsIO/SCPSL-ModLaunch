@@ -18,6 +18,7 @@ $destination = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../vendor/ModPat
 foreach ($source in @($package.ArchivePath, $package.SourcePath)) {
     Copy-Item -LiteralPath $source,($source+'.sha256') -Destination $destination -Force
 }
+[IO.File]::WriteAllBytes((Join-Path $destination 'ModPatchResourceReader.cs'), $package.ReaderSource)
 # Remove only superseded package archives after the new pair passes verification.
 Get-ChildItem -LiteralPath $destination -File | Where-Object {
     $_.Name -like 'SCPSL-ModPatch.Cli-*.zip*' -or
@@ -25,4 +26,4 @@ Get-ChildItem -LiteralPath $destination -File | Where-Object {
         $_.Name -ne [IO.Path]::GetFileName($package.SourcePath) -and
         $_.Name -ne ([IO.Path]::GetFileName($package.SourcePath) + '.sha256'))
 } | Remove-Item -Force
-Write-Host 'Imported the unified .NET 6 ModPatch program, resources, and exact source archive. Normal packaging needs no sibling checkout.'
+Write-Host 'Imported the .NET 6 ModPatch program, resources, PE record reader, and exact source archive. Normal packaging needs no sibling checkout.'

@@ -35,8 +35,9 @@ function Get-ModPatchPackage {
             $identity.singleFile -isnot [bool] -or -not $identity.singleFile -or
             $identity.selfContained -isnot [bool] -or $identity.selfContained -or
             $identity.entryPoint -cne 'SCPSL ModPatch.exe' -or 'CLI' -cnotin $identity.modes -or
-            'bundle-version-correction' -cnotin $identity.capabilities) {
-            throw 'Expected the unified Windows x64 .NET 6 ModPatch compatibility bundle with bundle-version correction.'
+            'bundle-version-correction' -cnotin $identity.capabilities -or
+            'gameassembly-patch-record-v1' -cnotin $identity.capabilities) {
+            throw 'Expected the Windows x64 .NET 6 ModPatch bundle with bundle-version correction and PE patch-record support.'
         }
         $sourceName = 'SCPSL.ModPatch.sources.' + $identity.sourceSha256.Substring(0, 12).ToLowerInvariant() + '.zip'
         if ($identity.sourceArchive -cne $sourceName) { throw 'ModPatch source archive name does not match its identity.' }
@@ -62,7 +63,28 @@ function Get-ModPatchPackage {
             $entries.Count -ne $paths.Count + 1) {
             throw 'ModPatch archive does not match its file inventory.'
         }
-        [pscustomobject]@{ ArchivePath = $archivePath; SourcePath = $sourcePath; Identity = $identity }
+        $sources = [IO.Compression.ZipFile]::OpenRead($sourcePath)
+        try {
+            $readers = @($sources.Entries | Where-Object FullName -CEQ 'SCPSL ModPatch/PatchUtils/ModPatchResourceReader.cs')
+            if ($readers.Count -ne 1 -or $readers[0].Length -eq 0) {
+                throw 'The ModPatch source archive must contain one PE patch-record reader.'
+            }
+            $stream = $readers[0].Open()
+            $buffer = [IO.MemoryStream]::new()
+            try {
+                $stream.CopyTo($buffer)
+                $readerSource = $buffer.ToArray()
+            }
+            finally { $stream.Dispose(); $buffer.Dispose() }
+        }
+        finally { $sources.Dispose() }
+        [pscustomobject]@{
+            ArchivePath = $archivePath
+            SourcePath = $sourcePath
+            Identity = $identity
+            ReaderSource = $readerSource
+            ReaderSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($readerSource))
+        }
     }
     finally { $zip.Dispose() }
 }

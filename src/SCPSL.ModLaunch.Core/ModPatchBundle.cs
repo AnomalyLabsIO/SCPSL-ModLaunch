@@ -11,6 +11,7 @@ public sealed class ModPatchBundle
     public const string Executable = "SCPSL ModPatch.exe";
     public const string Manifest = "patchinfo.json";
     public const string BundleVersionCapability = "bundle-version-correction";
+    public const string PatchRecordCapability = "gameassembly-patch-record-v1";
     public const string TypeTreeEmbeddingCapability = "unity-type-tree-embedding";
     public int SchemaVersion { get; set; }
     public string SourceRepository { get; set; } = "";
@@ -24,9 +25,32 @@ public sealed class ModPatchBundle
     public List<string> Capabilities { get; set; } = [];
     public List<PreparedFile> Files { get; set; } = [];
 
+    internal bool SupportsPatchRecord => Capabilities.Contains(PatchRecordCapability, StringComparer.Ordinal) &&
+        !Capabilities.Contains(TypeTreeEmbeddingCapability, StringComparer.Ordinal);
+
+    internal string ExecutableSha256 => Files.Single(file => file.RelativePath.Equals(Executable, StringComparison.OrdinalIgnoreCase)).Sha256;
+
     public static ModPatchBundle Read(string directory, bool verifyPackage = true)
     {
-        var bundle = FileOps.ReadJson<ModPatchBundle>(FileOps.SafePath(directory, "bundle.json"));
+        var bundle = ReadInventory(FileOps.SafePath(directory, "bundle.json"));
+        bundle.CheckFiles(directory, verifyPackage);
+        return bundle;
+    }
+
+    internal static ModPatchBundle? ReadInstalled(string directory)
+    {
+        string path = FileOps.SafePath(directory, "bundle.json");
+        if (!File.Exists(path)) return null;
+        ModPatchBundle bundle;
+        try { bundle = ReadInventory(path); }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return null; }
+        bundle.CheckFiles(directory, verifyPackage: false);
+        return bundle;
+    }
+
+    private static ModPatchBundle ReadInventory(string path)
+    {
+        var bundle = FileOps.ReadJson<ModPatchBundle>(path);
         if (bundle.SchemaVersion != 2 || bundle.SourceRepository != Repository ||
             !IsHash(bundle.SourceRevision, 40) || !IsHash(bundle.SourceSha256, 64) ||
             bundle.TargetFramework != "net6.0-windows" || bundle.RuntimeIdentifier != "win-x64" ||
@@ -36,14 +60,21 @@ public sealed class ModPatchBundle
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (bundle.Files is null) throw new InvalidDataException("The ModPatch bundle has no inventory.");
         foreach (var file in bundle.Files)
-            if (!paths.Add(file.RelativePath) || !IsHash(file.Sha256, 64) ||
-                (verifyPackage && (!File.Exists(FileOps.SafePath(directory, file.RelativePath)) ||
-                !FileOps.Hash(FileOps.SafePath(directory, file.RelativePath)).Equals(file.Sha256, StringComparison.OrdinalIgnoreCase))))
-                throw new InvalidDataException($"The ModPatch .NET 6 bundle is incomplete or changed: {file.RelativePath}.");
-        foreach (string path in paths) _ = FileOps.SafePath(directory, path);
+            if (file == null || string.IsNullOrWhiteSpace(file.RelativePath) || !paths.Add(file.RelativePath) || !IsHash(file.Sha256, 64))
+                throw new InvalidDataException($"The ModPatch .NET 6 bundle is incomplete or changed: {file?.RelativePath}.");
         if (!paths.Contains(Executable) || !paths.Contains(Manifest))
             throw new InvalidDataException("The ModPatch executable or pattern manifest is missing from the bundle.");
         return bundle;
+    }
+
+    private void CheckFiles(string directory, bool verifyPackage)
+    {
+        foreach (var file in Files)
+        {
+            string path = FileOps.SafePath(directory, file.RelativePath);
+            if (verifyPackage && (!File.Exists(path) || !FileOps.HashEquals(FileOps.Hash(path), file.Sha256)))
+                throw new InvalidDataException($"The ModPatch .NET 6 bundle is incomplete or changed: {file.RelativePath}.");
+        }
     }
 
     public static string LauncherPath(string manifestPath)
@@ -65,8 +96,10 @@ public sealed class ModPatchBundle
     internal static bool TryPinPatternManifest(string text, string revision, out JsonObject document)
     {
         if (!IsHash(revision, 40)) throw new InvalidDataException("ModPatch resources require an immutable source revision.");
-        // ModPatch permits comments in patchinfo.json; emit ordinary JSON after pinning.
-        document = JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip })?.AsObject()
+        // Match the definition syntax ModPatch accepts, then emit ordinary JSON after pinning.
+        if (text.StartsWith('\uFEFF')) text = text[1..];
+        document = JsonNode.Parse(text, documentOptions: new JsonDocumentOptions
+            { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })?.AsObject()
             ?? throw new InvalidDataException("Missing pattern manifest.");
         if (document["versionRanges"] is not JsonArray ranges || ranges.Count == 0)
             throw new InvalidDataException("The pattern manifest has no patch targets.");

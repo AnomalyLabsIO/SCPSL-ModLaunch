@@ -207,12 +207,12 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
 
     // Preparation never extracts the injection proxy. Keeping it only inside the official
     // archive avoids the game's recursive exact-name loader check even after a failed prepare.
-    internal static string ExtractMelonRuntime(string zipPath, string stage)
+    internal static string ExtractMelonRuntime(string zipPath, string stage, string proxyName = "version.dll")
     {
         using var archive = ZipFile.OpenRead(zipPath);
         var entries = ValidateArchive(archive, stage);
-        var bootstrap = entries.SingleOrDefault(x => x.Relative.Equals("version.dll", StringComparison.OrdinalIgnoreCase));
-        if (bootstrap.Entry is null) throw new InvalidDataException("The MelonLoader archive has no version.dll bootstrap.");
+        var bootstrap = entries.SingleOrDefault(x => x.Relative.Equals(proxyName, StringComparison.OrdinalIgnoreCase));
+        if (bootstrap.Entry is null) throw new InvalidDataException($"The MelonLoader archive has no {proxyName} bootstrap.");
         string bootstrapHash;
         using (var stream = bootstrap.Entry.Open())
         using (var hash = SHA256.Create()) bootstrapHash = Convert.ToHexString(hash.ComputeHash(stream));
@@ -220,7 +220,8 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
         {
             if (!relative.StartsWith("MelonLoader/", StringComparison.OrdinalIgnoreCase)) continue;
             // No nested injection proxies are accepted from a changed upstream layout.
-            if (Path.GetFileName(relative).Equals("version.dll", StringComparison.OrdinalIgnoreCase))
+            string name = Path.GetFileName(relative);
+            if (name.Equals("version.dll", StringComparison.OrdinalIgnoreCase) || name.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("The MelonLoader archive contains an unexpected nested loader proxy.");
             string target = SafePath(stage, relative);
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);

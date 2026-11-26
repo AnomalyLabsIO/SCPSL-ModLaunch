@@ -56,6 +56,26 @@ public sealed class LauncherOverviewTests
     }
 
     [Fact]
+    public void InstallationOverviewReadsInstalledToolVersionsIndependentlyOfPatchState()
+    {
+        using var game = new TestGame();
+        string assembly = typeof(LauncherInspection).Assembly.Location;
+        byte[] assemblyBytes = File.ReadAllBytes(assembly);
+        game.Write("MelonLoader/net6/MelonLoader.dll", assemblyBytes);
+        game.Write(".modlaunch/tools/ModPatch/" + ModPatchBundle.Executable, assemblyBytes);
+        var before = Snapshot(game.Root);
+
+        var overview = LauncherInspection.InspectInstallation(game.Root);
+        Version version = typeof(LauncherInspection).Assembly.GetName().Version!;
+        string expected = version.ToString(version.Revision > 0 ? 4 : 3);
+        Assert.Equal(expected, overview.MelonLoaderVersion);
+        Assert.Equal(expected, overview.ModPatchVersion);
+        Assert.Equal("No recorded patch", overview.PatchState);
+        Assert.Null(overview.GameVersion);
+        Assert.Equal(before, Snapshot(game.Root));
+    }
+
+    [Fact]
     public void InvalidManagedImageReportsAnUnknownLoaderVersionWithoutNativeResourceParsing()
     {
         using var game = new TestGame();
