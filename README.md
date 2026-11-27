@@ -12,7 +12,7 @@ Modded clients disable central authentication and the external anti-cheat. Patch
 
 **Restore originals** verifies the retained backup and restores the managed files.
 
-When **Check for updates** is enabled, the launcher checks if there are newer versions of ModLaunch, ModPatch, or MelonLoader. If a newer version is available, it downloads and installs it before starting the game.
+Launch installs the bundled MelonLoader build automatically, including upgrades from older installs. **Check for updates** controls online checks for ModLaunch and ModPatch.
 
 > You can add SCPSL-ModLaunch.exe to your Steam library as a non-Steam game to start the game with mods from Steam.
 

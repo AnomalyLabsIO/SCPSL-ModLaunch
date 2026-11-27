@@ -12,9 +12,10 @@ public sealed record PatchTools(string Directory, string DefinitionRevision, str
 public sealed class PersistentTools
 {
     public const string MelonVersion = "0.7.4";
-    public const string MelonSha256 = "6B9517411A84A2C9DF7277C46A33AE1E10842CBF0F06AD7A51DBB4DE8762F920";
-    internal const string MelonArchive = "MelonLoader-0.7.4.2673.x64.zip";
-    internal const string BootstrapSha256 = "CAFCA9BBD0EAF75FD35009524F6E5C9676E4C6A10C7FB1A908B09A55D3592E26";
+    public const string MelonSha256 = "BD8848421271E776DD9CAB588F1846ED1C15B329085CDC8C758A4D42E79D17CF";
+    internal const string MelonArchive = "MelonLoader-0.7.4.2677.x64.zip";
+    internal const string BootstrapSha256 = "09F02200AAF2C871C3C4B66D134A1D545E68DD68716B20A1CCF61674AA301981";
+    internal const string PreviousBootstrapSha256 = "CAFCA9BBD0EAF75FD35009524F6E5C9676E4C6A10C7FB1A908B09A55D3592E26";
     private const string EngineArchive = "SCPSL.ModPatch.dotnet6.0.zip";
     private static readonly string[] SupersededBundledSourceHashes =
     [
@@ -234,7 +235,7 @@ public sealed class PersistentTools
 
     internal string ResolveMelonBootstrap(string archive)
     {
-        string path = FileOps.SafePath(cache, $"bootstrap/{BootstrapSha256}/winhttp.bin");
+        string path = CachedMelonBootstrapPath(BootstrapSha256);
         if (File.Exists(path))
         {
             if (!FileOps.HashEquals(FileOps.Hash(path), BootstrapSha256))
@@ -247,6 +248,11 @@ public sealed class PersistentTools
         WriteResource(path, entry, BootstrapSha256);
         return path;
     }
+
+    internal string ResolvePendingMelonBootstrap(string hash, string currentBootstrap) =>
+        FileOps.HashEquals(hash, PreviousBootstrapSha256) ? CachedMelonBootstrapPath(PreviousBootstrapSha256) : currentBootstrap;
+
+    private string CachedMelonBootstrapPath(string hash) => FileOps.SafePath(cache, $"bootstrap/{hash}/winhttp.bin");
 
     private async Task<string?> ResolveEnginePackageAsync(string tag, string digest, bool allowDownload,
         Func<ModPatchBundle, Task> validate, CancellationToken ct)

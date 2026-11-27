@@ -306,17 +306,22 @@ public sealed class GameFileBackup(string root)
     }
 
     // Resume an interrupted root write before inspecting game-file hashes for a Steam update.
-    public void RecoverInstallation(Func<string>? bootstrap)
+    public void RecoverInstallation(Func<string>? bootstrap) =>
+        RecoverInstallationByHash(bootstrap is null ? null : _ => bootstrap());
+
+    internal bool RecoverInstallationByHash(Func<string, string>? bootstrap)
     {
         EnsureIdle();
-        if (!File.Exists(StatePath) || !ReadState().Complete) return;
+        if (!File.Exists(StatePath) || !ReadState().Complete) return false;
         var state = FinishRefresh(LoadComplete());
         if (state.Write?.Kind == "install" && bootstrap == null)
             throw new IOException("A previous loader installation is unfinished. Use Launch to complete it or Restore to recover the originals.");
         if (IsLegacyInstall(state.Write))
             throw new IOException("Use Launch to migrate the previous installation or Restore to recover the originals.");
-        state = FinishWrites(state, state.Write?.Kind == "install" ? bootstrap!() : null);
+        var write = state.Write;
+        state = FinishWrites(state, write is { Kind: "install" } ? bootstrap!(write.After[ProxyPath]!) : null);
         RecoverPatch(state);
+        return write != null;
     }
 
     private State RecoverPatch(State state)

@@ -39,13 +39,16 @@ public sealed class PersistentGameTests
     }
 
     [Theory]
-    [InlineData(false, "6000.4.11f1", null)]
-    [InlineData(true, "6000.4.11f1", null)]
-    [InlineData(false, "6000.0.43f1", null)]
-    [InlineData(false, "6000.4.11f1", "winhttp.dll")]
-    [InlineData(false, "6000.4.11f1", "version.dll")]
-    [InlineData(true, "6000.4.11f1", "version.dll")]
-    public async Task LauncherPreparationDeploysBootstrapPluginWithStockMelonLoader(bool upgrade, string unityVersion, string? externalProxy)
+    [InlineData(false, "6000.4.11f1", null, null)]
+    [InlineData(true, "6000.4.11f1", null, null)]
+    [InlineData(false, "6000.0.43f1", null, null)]
+    [InlineData(false, "6000.4.11f1", "winhttp.dll", null)]
+    [InlineData(false, "6000.4.11f1", "version.dll", null)]
+    [InlineData(true, "6000.4.11f1", "version.dll", null)]
+    [InlineData(false, "6000.4.11f1", null, false)]
+    [InlineData(false, "6000.4.11f1", null, true)]
+    public async Task LauncherPreparationDeploysBootstrapPluginWithStockMelonLoader(bool upgrade, string unityVersion,
+        string? externalProxy, bool? interruptedPreviousAlpha)
     {
         using var game = NewRecordGame();
         var repository = new DirectoryInfo(AppContext.BaseDirectory);
@@ -120,15 +123,42 @@ public sealed class PersistentGameTests
         byte[] oldLoader = [11, 12, 13];
         byte[] oldPlugin = [14, 15, 16];
         byte[]? oldProxy = null;
-        if (externalProxy != null)
+        const string winHttp = GameFileBackup.ProxyPath;
+        string previousArchive = Path.Combine(vendor, "MelonLoader", "MelonLoader-0.7.4.2673.x64.zip");
+        if (interruptedPreviousAlpha is { } interrupted)
+        {
+            string previousStage = Path.Combine(game.Root, ".modlaunch/previous-runtime");
+            Directory.CreateDirectory(previousStage);
+            Assert.Equal(PersistentTools.PreviousBootstrapSha256, ArtifactCache.ExtractMelonRuntime(previousArchive, previousStage, winHttp));
+            FileOps.WriteBytes(Path.Combine(previousStage, pluginPath), oldPlugin);
+            RuntimeInstallation.InstallPersistentRuntime(game.Root, previousStage, PersistentTools.Inventory(previousStage).ToArray(), "previous-alpha");
+
+            oldProxy = MelonArchiveEntry(previousArchive, winHttp);
+            string previousBootstrap = $".modlaunch/bootstrap/{PersistentTools.PreviousBootstrapSha256}/winhttp.bin";
+            game.Write(previousBootstrap, oldProxy);
+            new GameFileBackup(game.Root).CompleteInstallation(Path.Combine(game.Root, previousBootstrap), PersistentTools.PreviousBootstrapSha256);
+            if (interrupted)
+            {
+                string statePath = Path.Combine(game.Root, ".modlaunch/backup-state.json");
+                var state = JsonNode.Parse(File.ReadAllText(statePath))!;
+                var before = new JsonObject();
+                var after = new JsonObject();
+                foreach (string path in new[] { "SL-AC.dll", Boot, winHttp })
+                {
+                    before[path] = state["hashes"]![path]?.GetValue<string>();
+                    after[path] = state["moddedValues"]![path]?.GetValue<string>();
+                    state["moddedValues"]!.AsObject().Remove(path);
+                }
+                state["write"] = new JsonObject { ["kind"] = "install", ["before"] = before, ["after"] = after };
+                File.WriteAllText(statePath, state.ToJsonString());
+                File.Delete(Path.Combine(game.Root, winHttp));
+            }
+        }
+        else if (externalProxy != null)
         {
             string installedArchive = externalProxy == "version.dll"
-                ? Path.Combine(vendor, "MelonLoader", "MelonLoader-0.7.3.x64.zip") : archivePath;
-            using var archive = ZipFile.OpenRead(installedArchive);
-            using var proxy = archive.GetEntry(externalProxy)!.Open();
-            using var buffer = new MemoryStream();
-            proxy.CopyTo(buffer);
-            oldProxy = buffer.ToArray();
+                ? Path.Combine(vendor, "MelonLoader", "MelonLoader-0.7.3.x64.zip") : previousArchive;
+            oldProxy = MelonArchiveEntry(installedArchive, externalProxy);
             game.Write(externalProxy, oldProxy);
             game.Write(loaderPath, oldLoader);
             game.Write(pluginPath, oldPlugin);
@@ -147,15 +177,17 @@ public sealed class PersistentGameTests
         {
             Assert.Contains(transport.Requests, path => path.EndsWith("/releases/latest", StringComparison.Ordinal));
             Assert.Contains(transport.Requests, path => path.EndsWith("/commits", StringComparison.Ordinal));
-            string proxyHash = Convert.ToHexString(SHA256.HashData(oldProxy!));
-            if (proxyHash != PersistentTools.BootstrapSha256)
-                Assert.Equal(oldProxy, File.ReadAllBytes(Path.Combine(game.Root, ".modlaunch/proxy-history", proxyHash, externalProxy + ".bak")));
             string loaderHash = Convert.ToHexString(SHA256.HashData(oldLoader));
             string pluginHash = Convert.ToHexString(SHA256.HashData(oldPlugin));
             Assert.Equal(oldLoader, File.ReadAllBytes(Path.Combine(game.Root, ".modlaunch/runtime-history", loaderHash, loaderPath + ".bak")));
             Assert.Equal(oldPlugin, File.ReadAllBytes(Path.Combine(game.Root, ".modlaunch/runtime-history", pluginHash, pluginPath + ".bak")));
         }
         else Assert.Empty(transport.Requests);
+        if (oldProxy != null)
+        {
+            string proxyHash = Convert.ToHexString(SHA256.HashData(oldProxy));
+            Assert.Equal(oldProxy, File.ReadAllBytes(Path.Combine(game.Root, ".modlaunch/proxy-history", proxyHash, (externalProxy ?? winHttp) + ".bak")));
+        }
         if (upgrade) Assert.Contains("force_offline_generation = false", File.ReadAllText(Path.Combine(game.Root, "UserData/Loader.cfg")));
         game.Write("MelonLoader/Il2CppAssemblies/fixture.dll", [42]);
         var paths = GameFileBackup.PatchPaths.Concat(["winhttp.dll", loaderPath, pluginPath]).ToArray();
@@ -183,6 +215,15 @@ public sealed class PersistentGameTests
         Assert.True(new GameFileBackup(game.Root).Restore(_ => false));
         Assert.False(File.Exists(Path.Combine(game.Root, "winhttp.dll")));
         Assert.Equal(new byte[] { 42 }, File.ReadAllBytes(Path.Combine(game.Root, "MelonLoader/Il2CppAssemblies/fixture.dll")));
+    }
+
+    private static byte[] MelonArchiveEntry(string archivePath, string name)
+    {
+        using var archive = ZipFile.OpenRead(archivePath);
+        using var entry = archive.GetEntry(name)!.Open();
+        using var buffer = new MemoryStream();
+        entry.CopyTo(buffer);
+        return buffer.ToArray();
     }
 
     [Fact]

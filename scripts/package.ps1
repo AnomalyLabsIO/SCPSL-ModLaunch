@@ -10,7 +10,8 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'modpatch-package.ps1')
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$bootstrapProject = Join-Path (Split-Path -Parent $projectRoot) 'SCPSL.Bootstrap/SCPSL.ML.Bootstrap/SCPSL.ML.Bootstrap.csproj'
+$bootstrapRoot = Join-Path (Split-Path -Parent $projectRoot) 'SCPSL.Bootstrap'
+$bootstrapProject = Join-Path $bootstrapRoot 'SCPSL.ML.Bootstrap/SCPSL.ML.Bootstrap.csproj'
 if (-not (Test-Path -LiteralPath $bootstrapProject -PathType Leaf)) {
     throw "Bootstrap project not found at '$bootstrapProject'. Place SCPSL.Bootstrap next to the ModLaunch checkout."
 }
@@ -23,11 +24,15 @@ $launcherStage = Join-Path $stageRoot 'launcher'
 $releaseStage = Join-Path $stageRoot 'release'
 $releaseRoot = Join-Path $artifactRoot 'release'
 $bundlePath = Join-Path $artifactRoot 'adapter-bundled.zip'
-$melonArchivePath = Join-Path $projectRoot 'vendor/MelonLoader/MelonLoader-0.7.4.2673.x64.zip'
-$melonExpectedHash = '6B9517411A84A2C9DF7277C46A33AE1E10842CBF0F06AD7A51DBB4DE8762F920'
-if (-not (Test-Path -LiteralPath $melonArchivePath -PathType Leaf) -or
-    (Get-FileHash -LiteralPath $melonArchivePath -Algorithm SHA256).Hash -ne $melonExpectedHash) {
-    throw 'The embedded MelonLoader archive must match the pinned 0.7.4.2673 Windows x64 CI build.'
+$melonArchiveRelativePath = 'vendor/MelonLoader/MelonLoader-0.7.4.2677.x64.zip'
+$melonArchivePath = Join-Path $projectRoot $melonArchiveRelativePath
+$bootstrapMelonArchivePath = Join-Path $bootstrapRoot $melonArchiveRelativePath
+$melonExpectedHash = 'BD8848421271E776DD9CAB588F1846ED1C15B329085CDC8C758A4D42E79D17CF'
+foreach ($archivePath in $melonArchivePath, $bootstrapMelonArchivePath) {
+    if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash -ne $melonExpectedHash) {
+        throw "The MelonLoader archive at '$archivePath' must match the pinned 0.7.4.2677 Windows x64 CI build."
+    }
 }
 
 
@@ -85,7 +90,7 @@ try {
     $modPatchStage = Join-Path $stageRoot 'ModPatch'
     [IO.Compression.ZipFile]::ExtractToDirectory($modPatchArchive, $modPatchStage)
     Invoke-DotNet @('build', $bootstrapProject, '-c', $Configuration, '-o', $pluginStage,
-        "-p:ModLaunchRoot=$projectRoot", "-p:BaseIntermediateOutputPath=$pluginIntermediate/")
+        "-p:BaseIntermediateOutputPath=$pluginIntermediate/")
     $pluginPath = Join-Path $pluginStage 'SCPSL.ML.Bootstrap.dll'
     if (-not (Test-Path -LiteralPath $pluginPath -PathType Leaf)) { throw 'The SCP:SL MelonLoader plugin was not built.' }
     $uniqueBundle = Join-Path $stageRoot 'adapter-bundled.zip'

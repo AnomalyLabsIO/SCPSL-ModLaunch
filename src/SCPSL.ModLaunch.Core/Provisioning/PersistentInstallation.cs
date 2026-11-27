@@ -70,7 +70,10 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, F
             }
         }
 
-        backup.RecoverInstallation(bootstrap is { } bootstrapPath ? () => bootstrapPath : null);
+        bool recoveredWrite = backup.RecoverInstallationByHash(bootstrap is { } bootstrapPath
+            ? hash => tools.ResolvePendingMelonBootstrap(hash, bootstrapPath) : null);
+        if (!patchOnly && recoveredWrite)
+            externalProxies = IdentifyExternalMelonLoaderProxies(backup.GetOwnedProxyPaths(PersistentTools.BootstrapSha256));
         await backup.PatchAsync(createBackup, selected, async (receipt, originalMetadata) =>
         {
             log("Applying ModPatch to the game directory.");
@@ -135,6 +138,7 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, F
             byte[] image = File.ReadAllBytes(path);
             string hash = Convert.ToHexString(SHA256.HashData(image));
             if (FileOps.HashEquals(hash, PersistentTools.BootstrapSha256) ||
+                FileOps.HashEquals(hash, PersistentTools.PreviousBootstrapSha256) ||
                 FileOps.HashEquals(hash, BundledNativeBootstrap.NativeDllSha256) || IsMelonLoaderProxy(image))
                 recognized.Add(relative, hash);
         }

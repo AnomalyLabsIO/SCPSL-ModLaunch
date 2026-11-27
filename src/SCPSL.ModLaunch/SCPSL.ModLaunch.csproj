@@ -18,7 +18,7 @@
     <ProjectReference Include="../SCPSL.ModLaunch.Core/SCPSL.ModLaunch.Core.csproj" />
     <EmbeddedResource Include="$(AdapterBundlePath)" LogicalName="adapter-bundled.zip" Condition="'$(AdapterBundlePath)' != '' and Exists('$(AdapterBundlePath)')" />
     <EmbeddedResource Include="$(ModPatchBundlePath)" LogicalName="SCPSL.ModPatch.dotnet6.0.zip" Condition="'$(ModPatchBundlePath)' != '' and Exists('$(ModPatchBundlePath)')" />
-    <EmbeddedResource Include="$(MelonLoaderBundlePath)" LogicalName="MelonLoader-0.7.4.2673.x64.zip" Condition="'$(MelonLoaderBundlePath)' != '' and Exists('$(MelonLoaderBundlePath)')" />
+    <EmbeddedResource Include="$(MelonLoaderBundlePath)" LogicalName="MelonLoader-0.7.4.2677.x64.zip" Condition="'$(MelonLoaderBundlePath)' != '' and Exists('$(MelonLoaderBundlePath)')" />
     <EmbeddedResource Include="$(BootstrapPluginPath)" LogicalName="SCPSL.ML.Bootstrap.dll" Condition="'$(BootstrapPluginPath)' != '' and Exists('$(BootstrapPluginPath)')" />
   </ItemGroup>
   <Target Name="RequireToolsForPublish" BeforeTargets="PrepareForPublish">
