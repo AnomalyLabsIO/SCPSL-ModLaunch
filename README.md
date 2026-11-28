@@ -1,18 +1,15 @@
 # SCPSL-ModLaunch
 
-A Windows launcher that installs mods for **SCP: Secret Laboratory** using SCPSL-ModPatch and MelonLoader 0.7.4 alpha.
+A Windows launcher that installs mods for **SCP: Secret Laboratory** using SCPSL-ModPatch and MelonLoader alpha builds.
 
 Modded clients disable central authentication and the external anti-cheat. Patched clients can use the `host` command or connect to servers with `online_mode` disabled.
 
 ## Install and use
 
 1. Install the Windows x64 .NET 6 Desktop Runtime, version 6.0.36 or later in the 6.0 series.
-2. Download `SCPSL-ModLaunch.exe` and put it beside `SCPSL.exe`. [Releases](https://github.com/AnomalyLabsIO/SCPSL-ModLaunch/releases)
-3. Select **Launch** to back up and patch the game, install the loader and start SCP:SL.
-
-**Restore originals** verifies the retained backup and restores the managed files.
-
-Launch installs the bundled MelonLoader build automatically, including upgrades from older installs. **Check for updates** controls online checks for ModLaunch and ModPatch.
+2. Make a copy of your SCP:SL installation for modding. Do not run this in your Steam install.
+3. Download `SCPSL-ModLaunch.exe` and put it beside `SCPSL.exe`. [Releases](https://github.com/AnomalyLabsIO/SCPSL-ModLaunch/releases)
+4. Start the launcher and click "Launch" to get started.
 
 > You can add SCPSL-ModLaunch.exe to your Steam library as a non-Steam game to start the game with mods from Steam.
 

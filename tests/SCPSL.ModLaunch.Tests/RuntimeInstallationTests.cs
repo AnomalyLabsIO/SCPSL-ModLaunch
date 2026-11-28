@@ -427,6 +427,7 @@ public sealed class RuntimeInstallationTests
         StageFile(game, "MelonLoader/net6/MelonLoader.NativeHost.dll", "alpha native host"),
         StageFile(game, "MelonLoader/net6/Il2CppInterop.Runtime.dll", "alpha interop"),
         StageFile(game, "MelonLoader/net6/Il2CppInterop.Generator.dll", "alpha interop generator"),
+        StageFile(game, "MelonLoader/net6/AssetsTools.NET.dll", "alpha asset tools"),
         StageFile(game, "MelonLoader/net6/MelonLoader.runtimeconfig.json", "{}"),
         StageFile(game, "MelonLoader/net6/MelonLoader.deps.json", "{}"),
         StageFile(game, MelonGeneratorStartup.RelativePath, "alpha assembly generator"),

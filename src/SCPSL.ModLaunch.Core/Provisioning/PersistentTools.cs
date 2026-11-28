@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -11,11 +10,7 @@ public sealed record PatchTools(string Directory, string DefinitionRevision, str
 /// <summary>Selects a verified patch engine and manages independent definition updates.</summary>
 public sealed class PersistentTools
 {
-    public const string MelonVersion = "0.7.4";
-    public const string MelonSha256 = "BD8848421271E776DD9CAB588F1846ED1C15B329085CDC8C758A4D42E79D17CF";
-    internal const string MelonArchive = "MelonLoader-0.7.4.2677.x64.zip";
-    internal const string BootstrapSha256 = "09F02200AAF2C871C3C4B66D134A1D545E68DD68716B20A1CCF61674AA301981";
-    internal const string PreviousBootstrapSha256 = "CAFCA9BBD0EAF75FD35009524F6E5C9676E4C6A10C7FB1A908B09A55D3592E26";
+    internal MelonLoaderSource MelonLoader { get; }
     private const string EngineArchive = "SCPSL.ModPatch.dotnet6.0.zip";
     private static readonly string[] SupersededBundledSourceHashes =
     [
@@ -44,6 +39,7 @@ public sealed class PersistentTools
         this.log = log;
         this.readProductVersion = readProductVersion;
         artifacts = new ArtifactCache(http, log);
+        MelonLoader = new MelonLoaderSource(cache, http, log);
     }
 
     public async Task<PatchTools> ResolvePatchAsync(bool checkUpdates, Func<string, bool> confirm, CancellationToken ct)
@@ -216,43 +212,6 @@ public sealed class PersistentTools
             throw new InvalidDataException("The ModPatch executable has no product version.");
         return (version, hash);
     }
-
-    internal string ResolveMelonArchive()
-    {
-        string archive = FileOps.SafePath(cache, "tools/MelonLoader/" + MelonArchive);
-        if (File.Exists(archive))
-        {
-            if (!FileOps.HashEquals(FileOps.Hash(archive), MelonSha256))
-                throw new InvalidDataException($"The local {MelonArchive} differs from the pinned alpha build. It was preserved. Supply the pinned archive at {archive}.");
-            return archive;
-        }
-
-        using var resource = embedded(MelonArchive) ??
-            throw new InvalidDataException($"The packaged launcher is missing {MelonArchive}.");
-        WriteResource(archive, resource, MelonSha256);
-        return archive;
-    }
-
-    internal string ResolveMelonBootstrap(string archive)
-    {
-        string path = CachedMelonBootstrapPath(BootstrapSha256);
-        if (File.Exists(path))
-        {
-            if (!FileOps.HashEquals(FileOps.Hash(path), BootstrapSha256))
-                throw new InvalidDataException($"The cached MelonLoader bootstrap was modified and has been preserved: {path}");
-            return path;
-        }
-        using var zip = ZipFile.OpenRead(archive);
-        var bootstrap = zip.GetEntry(GameFileBackup.ProxyPath) ?? throw new InvalidDataException("The MelonLoader archive is missing winhttp.dll.");
-        using var entry = bootstrap.Open();
-        WriteResource(path, entry, BootstrapSha256);
-        return path;
-    }
-
-    internal string ResolvePendingMelonBootstrap(string hash, string currentBootstrap) =>
-        FileOps.HashEquals(hash, PreviousBootstrapSha256) ? CachedMelonBootstrapPath(PreviousBootstrapSha256) : currentBootstrap;
-
-    private string CachedMelonBootstrapPath(string hash) => FileOps.SafePath(cache, $"bootstrap/{hash}/winhttp.bin");
 
     private async Task<string?> ResolveEnginePackageAsync(string tag, string digest, bool allowDownload,
         Func<ModPatchBundle, Task> validate, CancellationToken ct)

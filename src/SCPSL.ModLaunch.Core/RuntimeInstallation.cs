@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using SCPSL.ModLaunch.Core.Provisioning;
 using Tomlet;
 using Tomlet.Models;
 
@@ -13,6 +14,7 @@ public sealed class RuntimeOwnership
     public string Fingerprint { get; set; } = "";
     public List<PreparedFile> Files { get; set; } = [];
     public List<string>? InstalledPaths { get; set; }
+    public MelonLoaderBuild? MelonLoader { get; set; }
 }
 
 public static class RuntimeInstallation
@@ -25,8 +27,9 @@ public static class RuntimeInstallation
     private static readonly string[] ProxyNames = ["version.dll", "winhttp.dll", "winmm.dll", "dinput8.dll", "dsound.dll", "dxgi.dll", "d3d11.dll", "opengl32.dll", "xinput1_3.dll", "xinput9_1_0.dll", "doorstop_config.ini"];
     private static readonly string[] RequiredRuntimePaths =
         ["MelonLoader/net6/MelonLoader.dll", "MelonLoader/net6/Il2CppInterop.Runtime.dll", "MelonLoader/net6/MelonLoader.runtimeconfig.json", "MelonLoader/net6/MelonLoader.deps.json"];
-    private static readonly string[] RequiredAlphaRuntimePaths =
-        [.. RequiredRuntimePaths, "MelonLoader/net6/MelonLoader.NativeHost.dll", "MelonLoader/net6/Il2CppInterop.Generator.dll", MelonGeneratorStartup.RelativePath, BootstrapPluginPath];
+    internal static readonly string[] RequiredAlphaRuntimePaths =
+        [.. RequiredRuntimePaths, "MelonLoader/net6/MelonLoader.NativeHost.dll", "MelonLoader/net6/Il2CppInterop.Generator.dll",
+            "MelonLoader/net6/AssetsTools.NET.dll", MelonGeneratorStartup.RelativePath, BootstrapPluginPath];
 
     public static void Preflight(string root, bool skipMelonLoader = false, bool allowBoundVersionProxy = false)
         => CheckConflicts(root, skipMelonLoader, allowBoundVersionProxy ? new HashSet<string> { "version.dll" } : null);
@@ -61,9 +64,14 @@ public static class RuntimeInstallation
 
     internal static bool HasAlphaOwnership(string root) => ReadOwnership(root).SchemaVersion == AlphaOwnershipSchema;
 
-    internal static bool ValidatePersistentRuntime(string root, string fingerprint)
+    internal static RuntimeOwnership? ReadPersistentOwnership(string root) =>
+        ReadOwnership(root) is { SchemaVersion: AlphaOwnershipSchema } owner ? owner : null;
+
+    internal static bool ValidatePersistentRuntime(string root, string fingerprint) =>
+        ReadPersistentOwnership(root) is { } owner && ValidatePersistentRuntime(root, owner, fingerprint);
+
+    internal static bool ValidatePersistentRuntime(string root, RuntimeOwnership owner, string fingerprint)
     {
-        var owner = ReadOwnership(root);
         if (owner.SchemaVersion != AlphaOwnershipSchema || owner.Fingerprint != fingerprint || string.IsNullOrWhiteSpace(fingerprint)) return false;
         var installed = owner.InstalledPaths?.ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (installed == null || installed.Count != owner.InstalledPaths!.Count || !RequiredAlphaRuntimePaths.All(installed.Contains)) return false;
@@ -90,11 +98,12 @@ public static class RuntimeInstallation
     public static void InstallFromStage(string root, string stage, IReadOnlyList<PreparedFile> files, string fingerprint, Action<string>? log = null)
         => InstallFromStage(root, stage, files, fingerprint, delegateGeneration: false, log);
 
-    internal static void InstallPersistentRuntime(string root, string stage, IReadOnlyList<PreparedFile> files, string fingerprint, Action<string>? log = null)
-        => InstallFromStage(root, stage, files, fingerprint, delegateGeneration: true, log);
+    internal static void InstallPersistentRuntime(string root, string stage, IReadOnlyList<PreparedFile> files, string fingerprint,
+        Action<string>? log = null, MelonLoaderBuild? melonLoader = null)
+        => InstallFromStage(root, stage, files, fingerprint, delegateGeneration: true, log, melonLoader);
 
     private static void InstallFromStage(string root, string stage, IReadOnlyList<PreparedFile> files, string fingerprint,
-        bool delegateGeneration, Action<string>? log)
+        bool delegateGeneration, Action<string>? log, MelonLoaderBuild? melonLoader = null)
     {
         string marker = FileOps.SafePath(root, ".modlaunch/runtime-owner.json");
         RuntimeOwnership ownership = ReadOwnership(root);
@@ -197,6 +206,7 @@ public static class RuntimeInstallation
         }
         ownership.SchemaVersion = delegateGeneration ? AlphaOwnershipSchema : 2;
         ownership.Fingerprint = fingerprint;
+        ownership.MelonLoader = melonLoader;
         ownership.InstalledPaths = incoming.Keys.OrderBy(x => x, StringComparer.Ordinal).ToList();
         FileOps.WriteJson(marker, ownership);
         foreach (string folder in new[] { "Mods", "Plugins", "UserData", "UserLibs" }) Directory.CreateDirectory(FileOps.SafePath(root, folder));
@@ -229,7 +239,7 @@ public static class RuntimeInstallation
 
     public static bool IsMutable(string path) => path.Equals(GeneratorConfig, StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsGeneratedAssembly(string path) => path.StartsWith(GeneratedAssemblies, StringComparison.OrdinalIgnoreCase) ||
+    internal static bool IsGeneratedAssembly(string path) => path.StartsWith(GeneratedAssemblies, StringComparison.OrdinalIgnoreCase) ||
         path.Equals(GeneratedAssemblies.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
 
     private static IEnumerable<string> LegacyGeneratedPaths(string root)

@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using SCPSL.ModLaunch.Core;
+using SCPSL.ModLaunch.Core.Provisioning;
 using Xunit;
 
 namespace SCPSL.ModLaunch.Tests;
@@ -118,15 +119,21 @@ public sealed class GameFileBackupTests
         using var game = PersistentGameTests.NewRecordGame();
         var backup = new GameFileBackup(game.Root);
         WriteLegacyInventory(game, backup, phase);
+        game.Write(PersistentInstallation.PendingRuntimePath, [45]);
+        string pendingRuntime = Path.Combine(game.Root, PersistentInstallation.PendingRuntimePath);
 
-        Assert.Contains("version.dll", backup.GetOwnedProxyPaths(new string('a', 64)));
+        Assert.Contains("version.dll", backup.GetOwnedProxyPaths());
+        if (phase == "install")
+            Assert.False(backup.RecoverInstallationByHash(_ => throw new InvalidOperationException(), deferLegacyMigration: true));
         Assert.True(backup.MigrateLegacyInstallation());
+        Assert.True(File.Exists(pendingRuntime));
         Assert.False(backup.MigrateLegacyInstallation());
         Assert.False(File.Exists(Path.Combine(game.Root, "version.dll")));
         Assert.Equal(game.Originals["GameAssembly.dll"], File.ReadAllBytes(Path.Combine(game.Root, "GameAssembly.dll")));
 
         game.Write("version.dll", [86]);
         Assert.True(backup.Restore(_ => throw new InvalidOperationException("Unexpected legacy proxy ownership.")));
+        Assert.False(File.Exists(pendingRuntime));
         Assert.Equal(new byte[] { 86 }, File.ReadAllBytes(Path.Combine(game.Root, "version.dll")));
     }
 
@@ -149,14 +156,16 @@ public sealed class GameFileBackupTests
         var state = JsonNode.Parse(File.ReadAllText(statePath))!;
         state["moddedValues"]!["version.dll"] = FileOps.Hash(proxy);
         File.WriteAllText(statePath, state.ToJsonString());
-        Assert.Empty(backup.GetOwnedProxyPaths(new string('a', 64)));
+        Assert.Empty(backup.GetOwnedProxyPaths());
         Assert.Throws<IOException>(() => backup.MigrateLegacyInstallation());
         Assert.Equal(new byte[] { 64 }, File.ReadAllBytes(proxy));
         Assert.Equal(new byte[] { 62 }, File.ReadAllBytes(assembly));
     }
 
-    [Fact]
-    public void WinHttpInstallResumesWithPinnedBytesAndStillRestoresTheOriginalAbsence()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WinHttpInstallResumesItsExactBytesAndStillRestoresTheOriginalAbsence(bool proxyAlreadyWritten)
     {
         using var game = PersistentGameTests.NewRecordGame();
         var backup = new GameFileBackup(game.Root);
@@ -183,16 +192,81 @@ public sealed class GameFileBackupTests
 
         string proxy = Path.Combine(game.Root, GameFileBackup.ProxyPath);
         game.Write(GameFileBackup.ProxyPath, [37]);
-        Assert.Empty(backup.GetOwnedProxyPaths(hash));
+        Assert.Empty(backup.GetOwnedProxyPaths());
         Assert.Throws<IOException>(() => backup.RecoverInstallation(() => bootstrap));
         Assert.Equal(new byte[] { 37 }, File.ReadAllBytes(proxy));
         File.Delete(proxy);
+        if (proxyAlreadyWritten) game.Write(GameFileBackup.ProxyPath, [19, 24]);
+        Assert.Null(backup.GetInstalledProxyHash());
 
-        backup.RecoverInstallation(() => bootstrap);
+        Assert.True(backup.RecoverInstallationByHash(requested =>
+        {
+            Assert.False(proxyAlreadyWritten);
+            Assert.Equal(hash, requested);
+            return bootstrap;
+        }));
         Assert.Equal(hash, FileOps.Hash(proxy));
-        Assert.Contains(GameFileBackup.ProxyPath, backup.GetOwnedProxyPaths(hash));
+        Assert.Equal(hash, backup.GetInstalledProxyHash());
+        Assert.Contains(GameFileBackup.ProxyPath, backup.GetOwnedProxyPaths());
         Assert.True(backup.Restore(_ => throw new InvalidOperationException("Expected a known alpha proxy.")));
         Assert.False(File.Exists(proxy));
+    }
+
+    [Fact]
+    public async Task ManagedWinHttpUpgradeArchivesThePreviousProxyAndRestoresWithoutTheTarget()
+    {
+        using var game = PersistentGameTests.NewRecordGame();
+        var backup = new GameFileBackup(game.Root);
+        await MakePatchReceipt(game, backup);
+        game.Write(".modlaunch/first.bin", [41]);
+        game.Write(".modlaunch/second.bin", [42]);
+        string first = Path.Combine(game.Root, ".modlaunch/first.bin");
+        string second = Path.Combine(game.Root, ".modlaunch/second.bin");
+        string live = Path.Combine(game.Root, GameFileBackup.ProxyPath);
+        string previousHash = FileOps.Hash(first);
+        string nextHash = FileOps.Hash(second);
+        string history = Path.Combine(game.Root, ".modlaunch/proxy-history", previousHash, GameFileBackup.ProxyPath + ".bak");
+        backup.CompleteInstallation(first, previousHash);
+        File.Delete(first);
+        backup.CompleteInstallation(null, previousHash, null);
+        Assert.Equal(previousHash, backup.GetInstalledProxyHash());
+        Assert.Throws<InvalidDataException>(() => backup.CompleteInstallation(live, nextHash));
+        Assert.Equal(previousHash, FileOps.Hash(history));
+        Assert.Equal(previousHash, FileOps.Hash(live));
+        Assert.Null(backup.GetInstalledProxyHash());
+        Assert.Contains(GameFileBackup.ProxyPath, backup.GetOwnedProxyPaths());
+
+        File.Delete(second);
+        game.Write(PersistentInstallation.PendingRuntimePath, [45]);
+        Assert.True(backup.Restore(_ => throw new InvalidOperationException("Expected a known managed proxy.")));
+        Assert.False(File.Exists(live));
+        Assert.False(File.Exists(Path.Combine(game.Root, PersistentInstallation.PendingRuntimePath)));
+        Assert.Equal(previousHash, FileOps.Hash(history));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResumedExplicitRestoreFinalizesPendingRuntimeCleanup(bool alreadyCleared)
+    {
+        using var game = PersistentGameTests.NewRecordGame();
+        var backup = new GameFileBackup(game.Root);
+        backup.Create();
+        if (!alreadyCleared) game.Write(PersistentInstallation.PendingRuntimePath, [45]);
+        string path = Path.Combine(game.Root, ".modlaunch", "backup-state.json");
+        var state = JsonNode.Parse(File.ReadAllText(path))!;
+        state["write"] = new JsonObject
+        {
+            ["kind"] = "restore",
+            ["before"] = new JsonObject(),
+            ["after"] = new JsonObject(),
+            ["clearPendingMelonLoader"] = true
+        };
+        File.WriteAllText(path, state.ToJsonString());
+
+        Assert.True(backup.RecoverInstallationByHash(_ => throw new InvalidOperationException("Restore has no proxy source.")));
+        Assert.False(File.Exists(Path.Combine(game.Root, PersistentInstallation.PendingRuntimePath)));
+        Assert.Null(JsonNode.Parse(File.ReadAllText(path))!["write"]);
     }
 
     [Theory]
@@ -255,12 +329,12 @@ public sealed class GameFileBackupTests
 
         Assert.Throws<InvalidDataException>(() => backup.CompleteInstallation(wrongBootstrap, bootstrapHash, approved));
         Assert.False(backup.MigrateLegacyInstallation());
-        Assert.Contains(legacy, backup.GetOwnedProxyPaths(bootstrapHash));
-        Assert.Contains(winHttp, backup.GetOwnedProxyPaths(bootstrapHash));
+        Assert.Contains(legacy, backup.GetOwnedProxyPaths());
+        Assert.Contains(winHttp, backup.GetOwnedProxyPaths());
 
         string history = Path.Combine(game.Root, ".modlaunch/proxy-history", approved[legacy], legacy + ".bak");
         File.WriteAllBytes(history, [44]);
-        Assert.DoesNotContain(legacy, backup.GetOwnedProxyPaths(bootstrapHash));
+        Assert.DoesNotContain(legacy, backup.GetOwnedProxyPaths());
         Assert.Throws<InvalidDataException>(() => backup.RecoverInstallation(() => bootstrap));
         Assert.Throws<InvalidDataException>(() => backup.Restore(_ => true));
         Assert.Equal(legacyBytes, File.ReadAllBytes(Path.Combine(game.Root, legacy)));

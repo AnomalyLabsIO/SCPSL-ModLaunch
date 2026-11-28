@@ -18,11 +18,10 @@
     <ProjectReference Include="../SCPSL.ModLaunch.Core/SCPSL.ModLaunch.Core.csproj" />
     <EmbeddedResource Include="$(AdapterBundlePath)" LogicalName="adapter-bundled.zip" Condition="'$(AdapterBundlePath)' != '' and Exists('$(AdapterBundlePath)')" />
     <EmbeddedResource Include="$(ModPatchBundlePath)" LogicalName="SCPSL.ModPatch.dotnet6.0.zip" Condition="'$(ModPatchBundlePath)' != '' and Exists('$(ModPatchBundlePath)')" />
-    <EmbeddedResource Include="$(MelonLoaderBundlePath)" LogicalName="MelonLoader-0.7.4.2677.x64.zip" Condition="'$(MelonLoaderBundlePath)' != '' and Exists('$(MelonLoaderBundlePath)')" />
     <EmbeddedResource Include="$(BootstrapPluginPath)" LogicalName="SCPSL.ML.Bootstrap.dll" Condition="'$(BootstrapPluginPath)' != '' and Exists('$(BootstrapPluginPath)')" />
   </ItemGroup>
   <Target Name="RequireToolsForPublish" BeforeTargets="PrepareForPublish">
     <Error Condition="!Exists('$(BootstrapPluginPath)')" Text="Publish through scripts/package.ps1 with the SCP:SL MelonLoader plugin." />
-    <Error Condition="!Exists('$(AdapterBundlePath)') or !Exists('$(ModPatchBundlePath)') or !Exists('$(MelonLoaderBundlePath)')" Text="Publish through scripts/package.ps1 with the headless companion, ModPatch, and MelonLoader packages." />
+    <Error Condition="!Exists('$(AdapterBundlePath)') or !Exists('$(ModPatchBundlePath)')" Text="Publish through scripts/package.ps1 with the headless companion and ModPatch packages." />
   </Target>
 </Project>

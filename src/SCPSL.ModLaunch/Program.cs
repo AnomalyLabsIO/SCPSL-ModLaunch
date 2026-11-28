@@ -102,7 +102,6 @@ internal static class Program
 
                 var settings = ModLaunchSettings.Load(root);
                 bool checkForUpdates = arguments.CheckForUpdates ?? settings.CheckForUpdates;
-                bool migrateMelonSetting = settings.MelonLoaderVersion != PersistentTools.MelonVersion;
                 using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
                 http.DefaultRequestHeaders.UserAgent.ParseAdd("SCPSL-ModLaunch/" + launcherVersion.ToString(3));
                 http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
@@ -117,12 +116,6 @@ internal static class Program
                     Log("In-place Patch complete. Launch will complete the loader installation.");
                     return 0;
                 }
-                if (migrateMelonSetting && File.Exists(FileOps.SafePath(cache, "settings.json")))
-                {
-                    settings.MelonLoaderVersion = PersistentTools.MelonVersion;
-                    settings.Save(root);
-                }
-
                 LauncherUpdater? updater = null;
                 if (checkForUpdates && string.Equals(executable, FileOps.SafePath(root, LauncherInstallation.ExecutableName), StringComparison.OrdinalIgnoreCase))
                 {

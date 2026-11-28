@@ -4,13 +4,14 @@ using System.Runtime.InteropServices;
 
 namespace SCPSL.ModLaunch;
 
-/// <summary>Keeps OS version queries away from a game's active version.dll loader proxy.</summary>
+/// <summary>Uses Windows libraries for version queries and HTTP while the game directory contains a loader proxy.</summary>
 internal static class NativeSystemLibraries
 {
     private static readonly object Gate = new();
     private static bool initialized;
-    // Retain the system module until process exit: its exports back cached P/Invoke stubs.
+    // Retain these modules until process exit because their exports back cached P/Invoke stubs.
     private static IntPtr versionModule;
+    private static IntPtr winHttpModule;
 
     internal static void Initialize()
     {
@@ -18,15 +19,19 @@ internal static class NativeSystemLibraries
         lock (Gate)
         {
             if (initialized) return;
-            string path = Path.Combine(Environment.SystemDirectory, "version.dll");
-            versionModule = NativeLibrary.Load(path);
-            // FileVersionInfo's native imports live in its framework assembly, not Core.
-            // Resolve the exact system path before that assembly's first version query.
+            versionModule = NativeLibrary.Load(Path.Combine(Environment.SystemDirectory, "version.dll"));
+            winHttpModule = NativeLibrary.Load(Path.Combine(Environment.SystemDirectory, "winhttp.dll"));
+            // Register with the framework assemblies before the first version or system proxy query.
             NativeLibrary.SetDllImportResolver(typeof(FileVersionInfo).Assembly, Resolve);
+            NativeLibrary.SetDllImportResolver(typeof(HttpClient).Assembly, Resolve);
             initialized = true;
         }
     }
 
-    private static IntPtr Resolve(string libraryName, Assembly assembly, DllImportSearchPath? searchPath) =>
-        libraryName.Equals("version.dll", StringComparison.OrdinalIgnoreCase) ? versionModule : IntPtr.Zero;
+    private static IntPtr Resolve(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
+    {
+        if (libraryName.Equals("version.dll", StringComparison.OrdinalIgnoreCase)) return versionModule;
+        if (libraryName.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase)) return winHttpModule;
+        return IntPtr.Zero;
+    }
 }

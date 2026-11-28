@@ -216,19 +216,31 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
         string bootstrapHash;
         using (var stream = bootstrap.Entry.Open())
         using (var hash = SHA256.Create()) bootstrapHash = Convert.ToHexString(hash.ComputeHash(stream));
+        var buffer = new byte[65536];
         foreach (var (entry, relative) in entries)
         {
             if (!relative.StartsWith("MelonLoader/", StringComparison.OrdinalIgnoreCase)) continue;
             // No nested injection proxies are accepted from a changed upstream layout.
-            string name = Path.GetFileName(relative);
-            if (name.Equals("version.dll", StringComparison.OrdinalIgnoreCase) || name.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase))
+            if (IsMelonProxyName(relative))
                 throw new InvalidDataException("The MelonLoader archive contains an unexpected nested loader proxy.");
             string target = SafePath(stage, relative);
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            entry.ExtractToFile(target, overwrite: false);
+            using var source = entry.Open();
+            using var extracted = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            int count;
+            while ((count = source.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                if (extracted.Length + count > entry.Length)
+                    throw new InvalidDataException($"Incorrect ZIP entry size: {relative}");
+                extracted.Write(buffer, 0, count);
+            }
+            if (extracted.Length != entry.Length) throw new InvalidDataException($"Incomplete ZIP entry: {relative}");
         }
         return bootstrapHash;
     }
+
+    internal static bool IsMelonProxyName(string path) => Path.GetFileName(path) is { } name &&
+        (name.Equals("version.dll", StringComparison.OrdinalIgnoreCase) || name.Equals("winhttp.dll", StringComparison.OrdinalIgnoreCase));
 
     internal static string BootstrapHash(string zipPath)
     {
@@ -241,7 +253,7 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
         return Convert.ToHexString(hash.ComputeHash(stream));
     }
 
-    private static List<(ZipArchiveEntry Entry, string Relative)> ValidateArchive(ZipArchive archive, string root)
+    internal static List<(ZipArchiveEntry Entry, string Relative)> ValidateArchive(ZipArchive archive, string root)
     {
         var files = new List<(ZipArchiveEntry, string)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

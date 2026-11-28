@@ -24,17 +24,6 @@ $launcherStage = Join-Path $stageRoot 'launcher'
 $releaseStage = Join-Path $stageRoot 'release'
 $releaseRoot = Join-Path $artifactRoot 'release'
 $bundlePath = Join-Path $artifactRoot 'adapter-bundled.zip'
-$melonArchiveRelativePath = 'vendor/MelonLoader/MelonLoader-0.7.4.2677.x64.zip'
-$melonArchivePath = Join-Path $projectRoot $melonArchiveRelativePath
-$bootstrapMelonArchivePath = Join-Path $bootstrapRoot $melonArchiveRelativePath
-$melonExpectedHash = 'BD8848421271E776DD9CAB588F1846ED1C15B329085CDC8C758A4D42E79D17CF'
-foreach ($archivePath in $melonArchivePath, $bootstrapMelonArchivePath) {
-    if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf) -or
-        (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash -ne $melonExpectedHash) {
-        throw "The MelonLoader archive at '$archivePath' must match the pinned 0.7.4.2677 Windows x64 CI build."
-    }
-}
-
 
 # A published tag must describe the actual EXE version, not just its download URL.
 if ($ReleaseVersion) {
@@ -97,8 +86,7 @@ try {
     [IO.Compression.ZipFile]::CreateFromDirectory($adapterStage, $uniqueBundle, [IO.Compression.CompressionLevel]::Optimal, $false)
     Copy-Item -LiteralPath $uniqueBundle -Destination $bundlePath -Force
     Invoke-DotNet (@('publish', 'src/SCPSL.ModLaunch/SCPSL.ModLaunch.csproj', '-o', $launcherStage, "-p:AdapterBundlePath=$bundlePath",
-        "-p:ModPatchBundlePath=$modPatchArchive", "-p:MelonLoaderBundlePath=$melonArchivePath",
-        "-p:BootstrapPluginPath=$pluginPath") + $publishOptions)
+        "-p:ModPatchBundlePath=$modPatchArchive", "-p:BootstrapPluginPath=$pluginPath") + $publishOptions)
     $launcherExe = Join-Path $launcherStage 'SCPSL-ModLaunch.exe'
     if (-not (Test-Path -LiteralPath $launcherExe)) { throw 'The launcher publish did not produce SCPSL-ModLaunch.exe.' }
     if ($ReleaseVersion) {

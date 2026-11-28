@@ -18,30 +18,6 @@ public sealed class PersistentToolsTests
     private const string SupersededSource = "EF82117A8FE1676E0FBB243A8096409F67253E0A617EE9E0EB58A1FF1A98EA1D";
 
     [Fact]
-    public void MissingMelonLoaderUsesOnlyTheBundledAssetAndNeverReplacesALocalArchive()
-    {
-        using var game = new TestGame();
-        var repository = new DirectoryInfo(AppContext.BaseDirectory);
-        while (repository != null && !File.Exists(Path.Combine(repository.FullName, "SCPSL-ModLaunch.sln")))
-            repository = repository.Parent;
-        Assert.NotNull(repository);
-        const string archive = PersistentTools.MelonArchive;
-        string payload = Path.Combine(repository!.FullName, "vendor/MelonLoader", archive);
-        using var handler = new Transport(_ => throw new InvalidOperationException("Unexpected network request."));
-        using var http = new HttpClient(handler);
-        var resolver = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), http,
-            name => name == archive ? File.OpenRead(payload) : null, _ => { });
-        string installed = resolver.ResolveMelonArchive();
-        Assert.Equal(installed, resolver.ResolveMelonArchive());
-        Assert.Equal(PersistentTools.MelonSha256, FileOps.Hash(installed));
-        Assert.Equal(PersistentTools.BootstrapSha256, FileOps.Hash(resolver.ResolveMelonBootstrap(installed)));
-        File.WriteAllBytes(installed, [51]);
-        Assert.Throws<InvalidDataException>(() => resolver.ResolveMelonArchive());
-        Assert.Equal(new byte[] { 51 }, File.ReadAllBytes(installed));
-        Assert.Empty(handler.Requests);
-    }
-
-    [Fact]
     public async Task UpdatesOffKeepsTheVerifiedEngineAndHashesTheExactLocalDefinitionBytes()
     {
         using var game = new TestGame();
