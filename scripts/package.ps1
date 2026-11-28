@@ -10,16 +10,9 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'modpatch-package.ps1')
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$bootstrapRoot = Join-Path (Split-Path -Parent $projectRoot) 'SCPSL.Bootstrap'
-$bootstrapProject = Join-Path $bootstrapRoot 'SCPSL.ML.Bootstrap/SCPSL.ML.Bootstrap.csproj'
-if (-not (Test-Path -LiteralPath $bootstrapProject -PathType Leaf)) {
-    throw "Bootstrap project not found at '$bootstrapProject'. Place SCPSL.Bootstrap next to the ModLaunch checkout."
-}
 $artifactRoot = Join-Path $projectRoot 'artifacts'
 $stageRoot = Join-Path $artifactRoot ('staging/' + [guid]::NewGuid().ToString('N'))
 $adapterStage = Join-Path $stageRoot 'adapter'
-$pluginStage = Join-Path $stageRoot 'plugin'
-$pluginIntermediate = Join-Path $stageRoot 'plugin-obj'
 $launcherStage = Join-Path $stageRoot 'launcher'
 $releaseStage = Join-Path $stageRoot 'release'
 $releaseRoot = Join-Path $artifactRoot 'release'
@@ -51,6 +44,23 @@ try {
     if (-not $SkipTests) {
         Invoke-DotNet @('test', 'tests/SCPSL.ModLaunch.Tests/SCPSL.ModLaunch.Tests.csproj', '-c', $Configuration)
     }
+    $pluginName = 'SCPSL.ML.Bootstrap'
+    $pluginPath = Join-Path $stageRoot "$pluginName.dll"
+    $pluginUrl = "https://github.com/AnomalyLabsIO/SCPSL-Bootstrap/releases/latest/download/$pluginName.dll"
+    Write-Host "Downloading $pluginUrl"
+    try {
+        Invoke-WebRequest -Uri $pluginUrl -OutFile $pluginPath -TimeoutSec 60 -MaximumRetryCount 2 -RetryIntervalSec 2
+        $pluginAssembly = [Reflection.AssemblyName]::GetAssemblyName($pluginPath)
+        if ($pluginAssembly.Name -cne $pluginName) {
+            throw "Expected assembly $pluginName but found $($pluginAssembly.Name)."
+        }
+    }
+    catch {
+        throw "Could not download a valid bootstrap plugin from '$pluginUrl'. $($_.Exception.Message)"
+    }
+    $pluginHash = (Get-FileHash -LiteralPath $pluginPath -Algorithm SHA256).Hash
+    Write-Host "Embedding $pluginName $($pluginAssembly.Version) (SHA-256 $pluginHash)."
+
     $publishOptions = @('-c', $Configuration, '-r', 'win-x64', '--self-contained', 'false',
         '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=false',
         '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:DebugType=None', '-p:DebugSymbols=false')
@@ -78,10 +88,6 @@ try {
     $modPatchArchive = $modPatchPackage.ArchivePath
     $modPatchStage = Join-Path $stageRoot 'ModPatch'
     [IO.Compression.ZipFile]::ExtractToDirectory($modPatchArchive, $modPatchStage)
-    Invoke-DotNet @('build', $bootstrapProject, '-c', $Configuration, '-o', $pluginStage,
-        "-p:BaseIntermediateOutputPath=$pluginIntermediate/")
-    $pluginPath = Join-Path $pluginStage 'SCPSL.ML.Bootstrap.dll'
-    if (-not (Test-Path -LiteralPath $pluginPath -PathType Leaf)) { throw 'The SCP:SL MelonLoader plugin was not built.' }
     $uniqueBundle = Join-Path $stageRoot 'adapter-bundled.zip'
     [IO.Compression.ZipFile]::CreateFromDirectory($adapterStage, $uniqueBundle, [IO.Compression.CompressionLevel]::Optimal, $false)
     Copy-Item -LiteralPath $uniqueBundle -Destination $bundlePath -Force
