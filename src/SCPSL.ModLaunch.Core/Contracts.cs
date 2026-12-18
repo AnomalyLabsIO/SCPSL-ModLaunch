@@ -80,6 +80,9 @@ public sealed class ModLaunchSettings
     public string MelonLoaderVersion { get; set; } = "0.7.3";
     public string AdapterRepository { get; set; } = "AnomalyLabsIO/SCPSL-ModLaunch";
     public bool CheckForUpdates { get; set; } = true;
+    public bool EnableFastResources { get; set; } = true;
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? CopySource { get; set; }
 
     [System.Text.Json.Serialization.JsonExtensionData]
     public Dictionary<string, JsonElement>? OtherSettings { get; set; }

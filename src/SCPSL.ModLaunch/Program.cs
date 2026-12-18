@@ -8,6 +8,8 @@ namespace SCPSL.ModLaunch;
 
 internal static class Program
 {
+    private const string GuiAction = "MODLAUNCH_GUI_ACTION";
+    private const string LiveGameWarning = "Live game directory detected. It is recommended to run mods in a separate copy of the game. Are you sure you want to continue?";
     private static readonly object LogGate = new();
     private static StreamWriter? logFile;
 
@@ -17,27 +19,47 @@ internal static class Program
         try
         {
             NativeSystemLibraries.Initialize();
-            if (LauncherEntryPoint.ResolveMode(args) == LauncherMode.Gui) return RunGui();
+            bool gui = LauncherEntryPoint.ResolveMode(args) == LauncherMode.Gui;
+            string executable = ExecutablePath();
+            // The GUI already checked this exact installation. Consume the handoff before starting any children.
+            bool guiAction = !gui && Environment.GetEnvironmentVariable(GuiAction) == executable;
+            if (guiAction) Environment.SetEnvironmentVariable(GuiAction, null);
+            else if (!PrepareStartup(executable, gui)) return gui ? 0 : 1;
+            if (gui) return RunGui(executable);
             bool interactiveConsole = NativeConsole.Initialize();
-            return RunCliAsync(args, interactiveConsole).GetAwaiter().GetResult();
+            return RunCliAsync(args, interactiveConsole, guiAction).GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
-            Dialog("SCPSL-ModLaunch", ex.Message);
+            if (DialogsEnabled) Dialog("SCPSL-ModLaunch", ex.Message);
+            else Console.Error.WriteLine(ex.Message);
             return 1;
         }
     }
 
-    private static int RunGui()
+    private static bool PrepareStartup(string executable, bool gui)
     {
-        string executable = ExecutablePath();
+        bool live = LauncherInstallation.IsLiveGamePath(executable);
+        if (live && !DialogsEnabled) throw new IOException(LiveGameWarning);
+        if (gui || DialogsEnabled) ApplicationConfiguration.Initialize();
+        if (live && MessageBox.Show(LiveGameWarning, "SCPSL ModLaunch", MessageBoxButtons.YesNo,
+            MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return false;
+        if (!DialogsEnabled) return true;
+        string root = LauncherInstallation.ResolveGameDirectory(executable, requireGameFiles: false);
+        if (LauncherInstallation.HasGameOrRecovery(root)) return true;
+        if (LauncherInstallation.IsLauncherOnly(root)) return GameCopyWindow.ChooseAndCopy(root);
+        MessageBox.Show(LauncherInstallation.PlacementMessage, "SCPSL ModLaunch", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        return false;
+    }
+
+    private static int RunGui(string executable)
+    {
         string root = LauncherInstallation.ResolveGameDirectory(executable);
         GuiLaunchAction? action;
         bool checkForUpdates;
         bool? enableFastResources;
         using (var directoryLock = new DirectoryLock(root))
         {
-            ApplicationConfiguration.Initialize();
             using var window = new LauncherWindow(root);
             Application.Run(window);
             action = window.SelectedAction;
@@ -51,17 +73,15 @@ internal static class Program
             start.ArgumentList.Add(checkForUpdates ? "--modlaunch-check-updates" : "--modlaunch-no-check-updates");
         if (action == GuiLaunchAction.Launch && enableFastResources.HasValue)
             start.ArgumentList.Add(enableFastResources.Value ? "--modlaunch-fast-resources" : "--modlaunch-no-fast-resources");
-        start.Environment["MODLAUNCH_GUI_ACTION"] = "1";
+        start.Environment[GuiAction] = executable;
         using var process = Process.Start(start) ?? throw new IOException("Could not start the selected launcher action.");
         return 0;
     }
 
-    private static async Task<int> RunCliAsync(string[] args, bool interactiveConsole)
+    private static async Task<int> RunCliAsync(string[] args, bool interactiveConsole, bool guiAction)
     {
         using var cancellation = new CancellationTokenSource();
-        bool fromGui = Environment.GetEnvironmentVariable("MODLAUNCH_GUI_ACTION") == "1" && Environment.UserInteractive &&
-            !Console.IsInputRedirected && !Console.IsOutputRedirected &&
-            Environment.GetEnvironmentVariable("MODLAUNCH_NO_DIALOG") != "1";
+        bool fromGui = guiAction && DialogsEnabled && !Console.IsInputRedirected && !Console.IsOutputRedirected;
         bool gameStarted = false;
         ConsoleCancelEventHandler cancelHandler = (_, e) =>
         {
@@ -180,6 +200,8 @@ internal static class Program
     }
 
     private static string ExecutablePath() => Environment.ProcessPath ?? throw new IOException("Cannot locate SCPSL-ModLaunch.exe.");
+    private static bool DialogsEnabled => OperatingSystem.IsWindows() && Environment.UserInteractive &&
+        Environment.GetEnvironmentVariable("MODLAUNCH_NO_DIALOG") != "1";
     private static Stream? Embedded(string name) => Assembly.GetExecutingAssembly().GetManifestResourceStream(name);
 
     private static void Log(string message)
@@ -195,8 +217,7 @@ internal static class Program
 
     private static void Dialog(string title, string message)
     {
-        if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("MODLAUNCH_NO_DIALOG") != "1")
-            _ = MessageBoxW(IntPtr.Zero, message, title, 0x10u);
+        _ = MessageBoxW(IntPtr.Zero, message, title, 0x10u);
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]

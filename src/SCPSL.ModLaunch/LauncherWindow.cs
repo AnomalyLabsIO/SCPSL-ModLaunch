@@ -40,12 +40,12 @@ internal sealed class LauncherWindow : Form
     };
     private readonly CheckBox checkUpdates = new() { Text = "Check for updates", Checked = true, AutoSize = true, FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat, UseVisualStyleBackColor = SystemInformation.HighContrast, Margin = new Padding(0, 10, 0, 14) };
     private readonly CheckBox fastResources = new() { Text = "FastResources", AutoSize = true, Margin = new Padding(22, 10, 0, 14) };
-    private readonly bool initialFastResources;
     private readonly ThemeButton launch = ActionButton("Launch", "Launch game");
-    private readonly Button prepare = ActionButton("Patch", "Back up game files and patch this installation");
-    private readonly Button restore = ActionButton("Restore originals", "Restore original game files");
+    private readonly Button copy = ActionButton("Copy game files...", "Copy game files...");
+    private readonly Button unpatch = ActionButton("Unpatch", "Unpatch");
+    private readonly string settingsError = "";
     private string? currentGameVersion;
-    private bool hasBackup;
+    private bool isPatched;
     private bool legacySession;
     private bool updatingMods;
     private bool busy;
@@ -54,22 +54,27 @@ internal sealed class LauncherWindow : Form
 
     internal GuiLaunchAction? SelectedAction { get; private set; }
     internal bool CheckForUpdates => checkUpdates.Checked;
-    internal bool? EnableFastResources => fastResources.Checked == initialFastResources ? null : fastResources.Checked;
+    internal bool? EnableFastResources => fastResources.Checked == FastResources.IsEnabled(root) ? null : fastResources.Checked;
 
     internal LauncherWindow(string root)
     {
         this.root = root;
         theme = LauncherThemePreferences.Load(root);
-        try { checkUpdates.Checked = ModLaunchSettings.Load(root).CheckForUpdates; }
+        try
+        {
+            var settings = ModLaunchSettings.Load(root);
+            checkUpdates.Checked = settings.CheckForUpdates;
+            fastResources.Checked = FastResources.GetLaunchSelection(root, settings.EnableFastResources).Checked;
+        }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
-            checkUpdates.Enabled = false;
-            details.Text = "Cannot read launcher settings. " + ex.Message;
+            fastResources.Enabled = checkUpdates.Enabled = false;
+            fastResources.Checked = FastResources.IsEnabled(root);
+            settingsError = details.Text = "Cannot read launcher settings. " + ex.Message;
             details.Visible = true;
         }
         Text = "SCPSL ModLaunch";
-        using (var iconStream = typeof(LauncherWindow).Assembly.GetManifestResourceStream("SCPSL.ModLaunch.Icon.ico")!)
-        using (var icon = new Icon(iconStream)) Icon = (Icon)icon.Clone();
+        Icon = LoadIcon();
         Font = new Font("Segoe UI", 10f);
         emphasisFont = new Font(Font, FontStyle.Bold);
         launch.Font = emphasisFont;
@@ -105,13 +110,20 @@ internal sealed class LauncherWindow : Form
         layout.Controls.Add(modCount, 0, 3);
         foreach (var column in ModColumns) mods.Columns.Add(column.Header, column.Width);
         layout.Controls.Add(mods, 0, 4);
-        initialFastResources = fastResources.Checked = FastResources.IsEnabled(root);
         toolTip.SetToolTip(fastResources, "On Launch, enable or restore background audio loading. Changes affect all starts of this game copy.");
         var options = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
         options.Controls.AddRange([checkUpdates, fastResources]);
         layout.Controls.Add(options, 0, 5);
-        var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true, Margin = Padding.Empty };
-        actions.Controls.AddRange([launch, prepare, restore]);
+        var actions = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        launch.Anchor = AnchorStyles.Left;
+        copy.Anchor = unpatch.Anchor = AnchorStyles.Right;
+        unpatch.Margin = Padding.Empty;
+        actions.Controls.Add(launch, 0, 0);
+        actions.Controls.Add(copy, 1, 0);
+        actions.Controls.Add(unpatch, 2, 0);
         layout.Controls.Add(actions, 0, 6);
         // Keep the existing initial keyboard focus; the theme button remains reachable with Tab.
         header.TabIndex = layout.Controls.Count;
@@ -122,22 +134,30 @@ internal sealed class LauncherWindow : Form
         launch.EnabledChanged += (_, _) => ApplyLaunchStyle();
         DpiChanged += (_, _) => ApplyLaunchStyle();
         launch.Click += (_, _) => SelectAction(GuiLaunchAction.Launch);
-        prepare.Click += (_, _) => SelectAction(GuiLaunchAction.Patch);
-        restore.Click += (_, _) => SelectAction(GuiLaunchAction.Restore);
-        checkUpdates.Click += (_, _) =>
+        unpatch.Click += (_, _) => SelectAction(GuiLaunchAction.Restore);
+        copy.Click += async (_, _) =>
+        {
+            GameCopyWindow.ChooseAndCopy(root, this);
+            // Unpatch can have completed even if a later copy step failed or was cancelled.
+            await RefreshAsync();
+        };
+        checkUpdates.Click += (_, _) => SavePreference(checkUpdates);
+        fastResources.Click += (_, _) => SavePreference(fastResources);
+        void SavePreference(CheckBox option)
         {
             try
             {
                 var settings = ModLaunchSettings.Load(root);
-                settings.CheckForUpdates = checkUpdates.Checked;
+                if (option == checkUpdates) settings.CheckForUpdates = option.Checked;
+                else settings.EnableFastResources = option.Checked;
                 settings.Save(root);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
             {
-                checkUpdates.Checked = !checkUpdates.Checked;
-                MessageBox.Show(this, ex.Message, "Could not save update preference", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                option.Checked = !option.Checked;
+                MessageBox.Show(this, ex.Message, "Could not save launcher preference", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
-        };
+        }
         themeToggle.Click += (_, _) =>
         {
             theme = theme == LauncherTheme.Dark ? LauncherTheme.Light : LauncherTheme.Dark;
@@ -165,6 +185,13 @@ internal sealed class LauncherWindow : Form
         FormClosing += (_, e) => { if (changingMod) e.Cancel = true; };
         ApplyTheme();
         SetBusy(true);
+    }
+
+    internal static Icon LoadIcon()
+    {
+        using var stream = typeof(LauncherWindow).Assembly.GetManifestResourceStream("SCPSL.ModLaunch.Icon.ico")!;
+        using var icon = new Icon(stream);
+        return (Icon)icon.Clone();
     }
 
     protected override void Dispose(bool disposing)
@@ -322,19 +349,20 @@ internal sealed class LauncherWindow : Form
 
     private async Task RefreshAsync()
     {
+        isPatched = modListAvailable = false;
         SetBusy(true);
         try
         {
             var overview = await Task.Run(() => LauncherInspection.InspectInstallation(root));
             if (IsDisposed) return;
-            hasBackup = overview.HasBackup;
+            isPatched = overview.IsPatched;
             legacySession = overview.HasLegacySession;
             currentGameVersion = overview.GameVersion;
             patchStateValue.Text = overview.PatchState;
             gameVersionValue.Text = currentGameVersion ?? "—";
             melonVersionValue.Text = overview.MelonLoaderVersion ?? "—";
             modPatchVersionValue.Text = overview.ModPatchVersion ?? "—";
-            details.Text = string.Join(Environment.NewLine, overview.Details.Prepend(details.Text).Where(line => line.Length != 0));
+            details.Text = string.Join(Environment.NewLine, overview.Details.Prepend(settingsError).Where(line => line.Length != 0));
             details.Visible = details.Text.Length != 0;
 
             var entries = await Task.Run(() => ModCatalog.Read(root));
@@ -409,8 +437,8 @@ internal sealed class LauncherWindow : Form
         UseWaitCursor = value;
         mods.Enabled = !value && modListAvailable && !legacySession;
         launch.Enabled = !value && !legacySession;
-        prepare.Enabled = !value && !legacySession;
-        restore.Enabled = !value && hasBackup && !legacySession;
+        copy.Enabled = !value && !legacySession;
+        unpatch.Enabled = !value && isPatched && !legacySession;
     }
 
     private void UpdateModCount() => modCount.Text = $"Mods   {mods.CheckedItems.Count} / {mods.Items.Count} enabled";
@@ -506,7 +534,7 @@ internal sealed class LauncherWindow : Form
         }
     }
 
-    private sealed record ThemePalette(Color Window, Color Control, Color Text, Color MutedText, Color Border, Color Hover, Color Pressed,
+    internal sealed record ThemePalette(Color Window, Color Control, Color Text, Color MutedText, Color Border, Color Hover, Color Pressed,
         Color Compatible, Color Incompatible)
     {
         internal static ThemePalette For(LauncherTheme theme)

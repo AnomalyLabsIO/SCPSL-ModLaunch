@@ -42,6 +42,10 @@ public sealed class GameFileBackup(string root)
             FileOps.HashEquals(ObserveOne(Live("UnityPlayer.dll")), patch.UnityHash))
             return (true, "Patched", patch.GameVersion);
 
+        if (state.Patch == null && state.Modded.TryGetValue(ModdingPackage.Player, out var player) &&
+            FileOps.HashEquals(live[ModdingPackage.Player], player))
+            return (true, "Unpatched", null);
+
         return live.All(file => FileOps.HashEquals(file.Value, state.Hashes[file.Key]))
             ? (true, "Original files", null)
             : (true, "Game files changed", null);
@@ -212,6 +216,24 @@ public sealed class GameFileBackup(string root)
         RequireHash(history, hash);
     }
 
+    // A refresh only undoes our own changes. Already updated files will be compared with
+    // the selected install, and the player in this directory must stay in place.
+    internal void UnpatchForCopy()
+    {
+        EnsureIdle();
+        if (!File.Exists(StatePath)) return;
+        var state = LoadComplete();
+        if (state.Write != null || state.PendingPatch != null || state.Refresh != null)
+            throw new IOException("Finish recovering this installation with Launch or --modlaunch-restore before copying game files.");
+        if (state.Patch == null) return;
+
+        VerifyOriginals(state);
+        var changes = Observe(state.Hashes.Keys).Where(file => file.Key != ModdingPackage.Player &&
+            !FileOps.HashEquals(file.Value, state.Hashes[file.Key]) &&
+            state.Modded.TryGetValue(file.Key, out var expected) && FileOps.HashEquals(file.Value, expected));
+        RestoreFiles(state, changes);
+    }
+
     public bool Restore(Func<IReadOnlyList<string>, bool> confirm)
     {
         EnsureIdle();
@@ -243,12 +265,17 @@ public sealed class GameFileBackup(string root)
         EnsureIdle();
         VerifyOriginals(state);
         VerifyObservation(live);
+        RestoreFiles(state, changes);
+        return true;
+    }
+
+    private void RestoreFiles(State state, IEnumerable<KeyValuePair<string, string?>> changes)
+    {
         var before = changes.ToDictionary(file => file.Key, file => file.Value);
-        var afterRestore = changes.ToDictionary(file => file.Key, file => state.Hashes[file.Key]);
+        var afterRestore = before.Keys.ToDictionary(path => path, path => state.Hashes[path]);
         FinishWrites(BeginWrites(state with { PendingPatch = null }, "restore", before, afterRestore,
             clearPendingMelonLoader: true));
         if (state.PendingPatch is { } abandoned) CleanupAttempt(abandoned);
-        return true;
     }
 
     // Resume old writes before inspecting Steam updates. An interrupted proxy install
@@ -575,7 +602,15 @@ public sealed class GameFileBackup(string root)
             }
             if (state.Hashes.TryGetValue(LegacyProxyPath, out var original) && original == null)
                 state.Hashes.Remove(LegacyProxyPath);
-            state = state with { Patch = null, ModdedValues = [] };
+            // Keep ownership of a player deliberately left in place by Copy. Otherwise
+            // the next Launch would promote the custom player to the original backup.
+            var retained = new Dictionary<string, string?>();
+            if (!write.After.ContainsKey(ModdingPackage.Player) &&
+                state.Modded.TryGetValue(ModdingPackage.Player, out var player) && player != null &&
+                !FileOps.HashEquals(player, state.Hashes[ModdingPackage.Player]) &&
+                FileOps.HashEquals(player, ObserveOne(Live(ModdingPackage.Player))))
+                retained[ModdingPackage.Player] = player;
+            state = state with { Patch = null, ModdedValues = retained };
         }
         if (write.Kind == "install-game")
             foreach (var file in write.After) state.Modded[file.Key] = file.Value;

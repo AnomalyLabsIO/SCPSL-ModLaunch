@@ -22,7 +22,10 @@ public sealed record LauncherOverview(string GameDirectory, string? GameVersion,
 }
 
 public sealed record LauncherInstallationOverview(string GameDirectory, string PatchState, string? GameVersion,
-    string? MelonLoaderVersion, string? ModPatchVersion, bool HasBackup, bool HasLegacySession, IReadOnlyList<string> Details);
+    string? MelonLoaderVersion, string? ModPatchVersion, bool HasBackup, bool HasLegacySession, IReadOnlyList<string> Details)
+{
+    public bool IsPatched => PatchState == "Patched";
+}
 
 /// <summary>Reads existing preparation/session evidence without preparing, patching, or reorganizing files.</summary>
 public static class LauncherInspection

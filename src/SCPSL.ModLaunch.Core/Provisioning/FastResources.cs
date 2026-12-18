@@ -15,12 +15,22 @@ public sealed class FastResources(string root, Action<string> log)
         this.resolveHost = resolveHost;
     }
 
-    public static bool IsEnabled(string root)
+    public static bool IsEnabled(string root) => ReadReceiptEnabled(root) == true;
+
+    public static (bool Enabled, bool Checked) GetLaunchSelection(string root, bool preference)
+    {
+        // A disabled or unreadable receipt may represent an unfinished restore.
+        bool? enabled = ReadReceiptEnabled(root);
+        return (enabled == true, preference && enabled != false);
+    }
+
+    private static bool? ReadReceiptEnabled(string root)
     {
         try
         {
             var file = new FileInfo(FileOps.SafePath(root, Receipt));
-            if (!file.Exists || file.Length > 65536) return false;
+            if (!file.Exists) return Directory.Exists(file.FullName) ? false : null;
+            if (file.Length > 65536) return false;
             using var receipt = JsonDocument.Parse(File.ReadAllBytes(file.FullName));
             return receipt.RootElement.ValueKind == JsonValueKind.Object &&
                 receipt.RootElement.TryGetProperty("Enabled", out var enabled) && enabled.ValueKind == JsonValueKind.True;

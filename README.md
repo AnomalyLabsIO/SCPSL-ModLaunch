@@ -7,19 +7,23 @@ Modded clients disable central authentication and the external anti-cheat. Patch
 ## Install and use
 
 1. Install the Windows x64 .NET 6 Desktop Runtime, version 6.0.36 or later in the 6.0 series.
-2. Make a copy of your SCP:SL installation for modding. Do not run this in your Steam install.
-3. Download `SCPSL-ModLaunch.exe` and put it beside `SCPSL.exe`. [Releases](https://github.com/AnomalyLabsIO/SCPSL-ModLaunch/releases)
-4. Start the launcher and click "Launch" to get started.
+2. Download [`SCPSL-ModLaunch.exe`](https://github.com/AnomalyLabsIO/SCPSL-ModLaunch/releases) into an empty folder outside the Steam installation.
+3. Run the launcher and choose your game's `SCPSL.exe`. ModLaunch checks the available space, copies the game into that folder and opens the launcher. If you already have a separate copy, put the launcher beside its `SCPSL.exe` and run it there.
+4. Click **Launch** to get started.
+
+If you start ModLaunch in the live Steam game folder or a subfolder, choose **No** at the warning to exit without making changes. **Yes** continues in that location.
 
 > You can add SCPSL-ModLaunch.exe to your Steam library as a non-Steam game to start the game with mods from Steam.
 
 **Launch** keeps verified originals under `.modlaunch`, patches the game and installs the matching loader. The player loads `MelonLoader/net6/MelonLoader.Bootstrap.dll` directly. ModLaunch moves any game-root `winhttp.dll` out of the way and saves a verified copy under `.modlaunch/proxy-history`. Leave the proxy out of the game directory.
 
-**Patch** installs the player and patches GameAssembly without starting the game. It preserves the original metadata and `globalgamemanagers`. Use **Launch** to complete the runtime installation. A previously patched standalone copy without a ModLaunch backup needs clean originals first.
+**Copy game files...** updates an existing copy from a clean install. The picker starts in the last folder you copied from, or in the Steam installation if ModLaunch can find it. ModLaunch undoes its patches and FastResources changes, then copies only new or changed game files. It keeps your local player and mods in place. Click **Launch** to play with mods again.
+
+**Unpatch** restores the original game files and undoes FastResources changes. It is available when ModLaunch detects a patched game. A previously patched standalone copy without a ModLaunch backup needs clean originals first.
 
 The launcher includes a local distribution. With update checks enabled, it checks [SCPSL.Modding releases](https://github.com/AnomalyLabsIO/SCPSL.Modding/releases) and caches verified downloads for offline reuse. MelonLoader can still need internet access and extra time to download dependencies and generate interop assemblies on first startup.
 
-**FastResources** is optional. Check it and click **Launch** to enable background audio loading for supported assets. The changes affect all launches of this game copy. Uncheck it and click **Launch** to undo them, or use **Restore originals**. Keep `SCPSL.FastResources.json` until restoration succeeds. If an asset has changed, resolve the reported conflict and retry the restore.
+**FastResources** is checked by default in the GUI. The launcher remembers your choice for each game copy. Clicking **Launch** with it checked enables background audio loading for supported assets. The changes affect all launches of this game copy. Uncheck it and click **Launch** to undo them, or use **Unpatch**. Keep `SCPSL.FastResources.json` until restoration succeeds. If an asset has changed, resolve the reported conflict and retry the restore.
 
 ## Adding mods
 

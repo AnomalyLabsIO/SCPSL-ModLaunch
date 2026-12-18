@@ -8,6 +8,7 @@ namespace SCPSL.ModLaunch.Core;
 public static class LauncherInstallation
 {
     public const string ExecutableName = "SCPSL-ModLaunch.exe";
+    public const string PlacementMessage = "Place " + ExecutableName + " beside SCPSL.exe or in an empty directory to copy a game installation.";
     public const string ShortcutName = "SCPSL ModLaunch.lnk";
     public const string GuiShortcutName = "SCPSL ModLaunch GUI.lnk";
     public const string LegacyShortcutName = "SCPSL-ModLaunch.lnk";
@@ -15,6 +16,20 @@ public static class LauncherInstallation
     public const string GuiShortcutArguments = "--modlaunch-gui";
     private const string PrivateDirectory = ".modlaunch";
     private const string OwnershipName = "launcher-installation.json";
+
+    public static bool IsLiveGamePath(string executablePath) =>
+        Path.GetFullPath(executablePath).Replace('/', '\\').Contains(
+            @"\steamapps\common\SCP Secret Laboratory\", StringComparison.OrdinalIgnoreCase);
+
+    // An interrupted replacement can leave the game executable missing until recovery.
+    public static bool HasGameOrRecovery(string root) =>
+        File.Exists(FileOps.SafePath(root, "SCPSL.exe")) ||
+        File.Exists(FileOps.SafePath(root, PrivateDirectory + "/session.json")) ||
+        new GameFileBackup(root).IsAvailable();
+
+    public static bool IsLauncherOnly(string directory) =>
+        File.Exists(Path.Combine(directory, ExecutableName)) &&
+        !Directory.EnumerateFileSystemEntries(directory).Skip(1).Any();
 
     public static string ResolveGameDirectory(string executablePath, bool requireGameFiles = true)
     {
@@ -28,11 +43,8 @@ public static class LauncherInstallation
         FileOps.RejectLink(executable);
         FileOps.RejectLink(directory);
         FileOps.RejectLink(root);
-        // A missing retail EXE must not prevent recovery of an interrupted replacement.
-        if (requireGameFiles && !File.Exists(FileOps.SafePath(root, "SCPSL.exe")) &&
-            !File.Exists(FileOps.SafePath(root, PrivateDirectory + "/session.json")) &&
-            !new GameFileBackup(root).IsAvailable())
-            throw new InvalidDataException($"Place {ExecutableName} beside SCPSL.exe or in that game's {PrivateDirectory} directory.");
+        if (requireGameFiles && !HasGameOrRecovery(root))
+            throw new InvalidDataException(PlacementMessage);
         return root;
     }
 

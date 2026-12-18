@@ -199,6 +199,7 @@ public sealed class PersistentGameTests
         var fresh = LauncherInspection.InspectInstallation(game.Root);
         Assert.Equal(game.Root, fresh.GameDirectory);
         Assert.Equal("No recorded patch", fresh.PatchState);
+        Assert.False(fresh.IsPatched);
         Assert.Null(fresh.GameVersion);
         Assert.False(fresh.HasBackup);
         Assert.False(Directory.Exists(Path.Combine(game.Root, ".modlaunch")));
@@ -208,6 +209,7 @@ public sealed class PersistentGameTests
         string before = FileOps.Hash(statePath);
         var patched = LauncherInspection.InspectInstallation(game.Root);
         Assert.Equal("Patched", patched.PatchState);
+        Assert.True(patched.IsPatched);
         Assert.Equal("15.0.0", patched.GameVersion);
         Assert.True(patched.HasBackup);
         Assert.Equal(before, FileOps.Hash(statePath));
@@ -215,13 +217,67 @@ public sealed class PersistentGameTests
         game.Write("UnityPlayer.dll", [9, 8, 7]);
         var changed = LauncherInspection.InspectInstallation(game.Root);
         Assert.Equal("Game files changed", changed.PatchState);
+        Assert.False(changed.IsPatched);
         Assert.Null(changed.GameVersion);
         Assert.True(backup.Restore(_ => false));
 
         var restored = LauncherInspection.InspectInstallation(game.Root);
         Assert.Equal("Original files", restored.PatchState);
+        Assert.False(restored.IsPatched);
         Assert.Null(restored.GameVersion);
         Assert.True(restored.HasBackup);
+    }
+
+    [Fact]
+    public async Task RefreshUnpatchesBeforeComparisonAndDoesNotPromoteTheRetainedPlayerOnRelaunch()
+    {
+        using var game = new TestGame();
+        using var source = new TestGame();
+        var backup = new GameFileBackup(game.Root);
+        await backup.PatchAsync(true, Tools, path => ApplyPatch(game, path));
+        backup.CompleteInstallation();
+        string player = Path.Combine(game.Root, "SCPSL.exe");
+        string custom = FileOps.Hash(player);
+        string original = FileOps.Hash(Path.Combine(game.Root, ".modlaunch/backup/SCPSL.exe"));
+        source.Write("SCPSL.exe", [1, 2, 3]);
+        source.Write(Assembly, [12, 34, 56]);
+        using (File.Open(player, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            int count = await GameInstallCopy.RefreshAsync(Path.Combine(source.Root, "SCPSL.exe"), game.Root,
+                new Progress<GameCopyProgress>(), default);
+            Assert.Equal(1, count);
+            Assert.Equal(custom, FileOps.Hash(player));
+            Assert.Equal(original, FileOps.Hash(Path.Combine(game.Root, ".modlaunch/backup/SCPSL.exe")));
+        }
+        var refreshed = LauncherInspection.InspectInstallation(game.Root);
+        Assert.False(refreshed.IsPatched);
+        Assert.True(refreshed.HasBackup);
+        Assert.Equal("Unpatched", refreshed.PatchState);
+        Assert.True(File.Exists(Path.Combine(game.Root, "SL-AC.dll")));
+        await backup.PatchAsync(true, Tools, async path =>
+        {
+            Assert.Equal(original, FileOps.Hash(player));
+            Assert.Equal(new byte[] { 12, 34, 56 }, File.ReadAllBytes(Path.Combine(game.Root, Assembly)));
+            await ApplyPatch(game, path);
+        });
+        Assert.True(LauncherInspection.InspectInstallation(game.Root).IsPatched);
+        Assert.True(backup.Restore(_ => false));
+        Assert.Equal(original, FileOps.Hash(player));
+        Assert.Equal(new byte[] { 12, 34, 56 }, File.ReadAllBytes(Path.Combine(game.Root, Assembly)));
+    }
+
+    [Fact]
+    public async Task BadOrPatchedSourceDoesNotUnpatchTheDestination()
+    {
+        using var game = new TestGame();
+        using var source = new TestGame();
+        var backup = new GameFileBackup(game.Root);
+        await backup.PatchAsync(true, Tools, path => ApplyPatch(game, path));
+        await new GameFileBackup(source.Root).PatchAsync(true, Tools, path => ApplyPatch(source, path));
+        foreach (string root in new[] { game.Root, source.Root })
+            await Assert.ThrowsAsync<IOException>(() => GameInstallCopy.RefreshAsync(
+                Path.Combine(root, "SCPSL.exe"), game.Root, new Progress<GameCopyProgress>(), default));
+        Assert.True(LauncherInspection.InspectInstallation(game.Root).IsPatched);
     }
 
     [Fact]

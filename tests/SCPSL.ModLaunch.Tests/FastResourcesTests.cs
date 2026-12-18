@@ -9,6 +9,38 @@ public sealed class FastResourcesTests
 {
     private const string Enabled = """{"enabled":true,"preloadWind":true}""";
 
+    [Fact]
+    public void GuiDefaultsToApplyingFastResourcesAndRemembersAnOptOutPerCopy()
+    {
+        using var game = new TestGame();
+        using var other = new TestGame();
+        game.Write(".modlaunch/settings.json", """{"checkForUpdates":false,"extra":42}"""u8.ToArray());
+        var settings = ModLaunchSettings.Load(game.Root);
+        Assert.Equal((false, true), FastResources.GetLaunchSelection(game.Root, settings.EnableFastResources));
+        settings.EnableFastResources = false;
+        settings.Save(game.Root);
+
+        var saved = ModLaunchSettings.Load(game.Root);
+        Assert.Equal((false, false), FastResources.GetLaunchSelection(game.Root, saved.EnableFastResources));
+        Assert.False(saved.CheckForUpdates);
+        Assert.Equal(42, saved.OtherSettings!["extra"].GetInt32());
+        Assert.True(ModLaunchSettings.Load(other.Root).EnableFastResources);
+        Assert.False(Directory.Exists(Path.Combine(other.Root, ".modlaunch")));
+    }
+
+    [Theory]
+    [InlineData("""{"Enabled":true}""", true, true, true)]
+    [InlineData("""{"Enabled":true}""", false, true, false)]
+    [InlineData("""{"Enabled":false}""", true, false, false)]
+    [InlineData("invalid", true, false, false)]
+    public void GuiRespectsActiveAndUnfinishedReceipts(string receipt, bool preference, bool enabled, bool selected)
+    {
+        using var game = new TestGame();
+        game.Write(FastResources.Receipt, Encoding.UTF8.GetBytes(receipt));
+        Assert.Equal((enabled, selected), FastResources.GetLaunchSelection(game.Root, preference));
+        Assert.Equal(receipt, File.ReadAllText(Path.Combine(game.Root, FastResources.Receipt)));
+    }
+
     [Theory]
     [InlineData(null, false)]
     [InlineData(Enabled, true)]
@@ -139,6 +171,45 @@ public sealed class FastResourcesTests
     }
 
     private static HostRuntimeInfo Host(TestGame game) => new(game.Stage, "hostfxr", new Version(6, 0));
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GameCopyRestoresAudioBeforeComparingAndStopsOnConflict(bool conflict)
+    {
+        using var game = Installed();
+        using var source = new TestGame();
+        const string audio = "SCPSL_Data/resources.assets";
+        source.Write(audio, [12, 34]);
+        source.Write("new.file", [90]);
+        game.Write(audio, [56, 78]);
+        game.Write(FastResources.Receipt, """{"Enabled":true}"""u8.ToArray());
+        var resources = new FastResources(game.Root, _ => { }, (_, args, _, _, _, _, _) =>
+        {
+            Assert.Equal("restore", args.First());
+            Assert.False(File.Exists(Path.Combine(game.Root, "new.file")));
+            if (conflict) throw new IOException("asset changed");
+            game.Write(audio, [12, 34]);
+            File.Delete(Path.Combine(game.Root, FastResources.Receipt));
+            return Task.FromResult("");
+        }, () => Host(game));
+        var copy = GameInstallCopy.RefreshAsync(Path.Combine(source.Root, "SCPSL.exe"), game.Root,
+            new Progress<GameCopyProgress>(), default, _ => 1, resources);
+        if (conflict)
+        {
+            var error = await Assert.ThrowsAsync<IOException>(() => copy);
+            Assert.Equal("asset changed", error.Message);
+            Assert.Equal(new byte[] { 56, 78 }, File.ReadAllBytes(Path.Combine(game.Root, audio)));
+            Assert.False(File.Exists(Path.Combine(game.Root, "new.file")));
+        }
+        else
+        {
+            Assert.Equal(1, await copy);
+            Assert.Equal(new byte[] { 12, 34 }, File.ReadAllBytes(Path.Combine(game.Root, audio)));
+            Assert.True(File.Exists(Path.Combine(game.Root, "new.file")));
+        }
+        Assert.Equal(conflict, FastResources.IsEnabled(game.Root));
+    }
 
     private static TestGame Installed()
     {
