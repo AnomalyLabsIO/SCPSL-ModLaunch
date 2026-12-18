@@ -89,6 +89,18 @@ public sealed class ForkPatchEngineTests
         Assert.Throws<InvalidDataException>(() => ModPatchBundle.Read(root));
     }
 
+    [Fact]
+    public void LiveBundleDoesNotNeedBundleVersionCorrectionCapability()
+    {
+        using var game = new TestGame();
+        string root = CreateBundle(game.Root);
+        string path = Path.Combine(root, "bundle.json");
+        var bundle = FileOps.ReadJson<ModPatchBundle>(path);
+        bundle.Capabilities = [ModPatchBundle.PatchRecordCapability];
+        FileOps.WriteJson(path, bundle);
+        Assert.True(ModPatchBundle.Read(root).SupportsPatchRecord);
+    }
+
     [Theory]
     [InlineData("legacy-schema")]
     [InlineData("standalone-framework")]
@@ -97,7 +109,7 @@ public sealed class ForkPatchEngineTests
     [InlineData("self-contained")]
     [InlineData("missing-self-contained")]
     [InlineData("multiple-files")]
-    [InlineData("missing-bundle-correction")]
+    [InlineData("missing-capabilities")]
     public void BundleRejectsPackagesOtherThanTheUnifiedNetSixBuild(string condition)
     {
         using var game = new TestGame();
@@ -113,7 +125,7 @@ public sealed class ForkPatchEngineTests
             case "self-contained": bundle["selfContained"] = true; break;
             case "missing-self-contained": bundle.Remove("selfContained"); break;
             case "multiple-files": bundle["singleFile"] = false; break;
-            case "missing-bundle-correction": bundle.Remove("capabilities"); break;
+            case "missing-capabilities": bundle.Remove("capabilities"); break;
         }
         File.WriteAllText(path, bundle.ToJsonString());
         Assert.Throws<InvalidDataException>(() => ModPatchBundle.Read(root));
@@ -357,7 +369,7 @@ public sealed class ForkPatchEngineTests
         Assert.Equal(new Version(14, 2, 8), result.GameVersion);
         Assert.Equal("applied", Assert.Single(result.Patches.Where(patch => patch.Method == "Fixture$$Run")).Status);
         Assert.Equal("applied", Assert.Single(result.Patches.Where(patch => patch.Method == GameFileContract.BundleVersionPatchName)).Status);
-        Assert.True(result.BundleVersion.Matches("14.2.8", FileOps.Hash(Path.Combine(fixture.Game.Root, GameFileContract.BundleVersionPath))));
+        Assert.True(result.BundleVersion!.Matches("14.2.8", FileOps.Hash(Path.Combine(fixture.Game.Root, GameFileContract.BundleVersionPath))));
         Assert.True(result.MetadataNormalizedForParser);
     }
 
@@ -372,6 +384,7 @@ public sealed class ForkPatchEngineTests
     [InlineData("unity")]
     [InlineData("metadata-version")]
     [InlineData("missing-configured")]
+    [InlineData("missing-byte-range")]
     [InlineData("wrong-configured-index")]
     [InlineData("wrong-configured-method")]
     [InlineData("unexpected-build-type")]
@@ -389,6 +402,13 @@ public sealed class ForkPatchEngineTests
         payload["metadataVersion"] = 31;
         var manifestObject = JsonNode.Parse(Manifest)!;
         var patches = payload["patches"]!.AsArray();
+        if (condition != "missing-byte-range")
+        {
+            var write = patches[0]!["writes"]![0]!;
+            write["fileOffset"] = 33;
+            write["beforeHex"] = "01";
+            write["afterHex"] = "00";
+        }
         switch (condition)
         {
             case "baseline": payload["baseDllSha256"] = new string('a', 64); break;
@@ -427,12 +447,49 @@ public sealed class ForkPatchEngineTests
         else Assert.Throws<InvalidDataException>(Validate);
     }
 
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("metadata-write")]
+    [InlineData("bundle-correct")]
+    [InlineData("correction")]
+    [InlineData("metadata-change")]
+    [InlineData("bundle-change")]
+    [InlineData("player-change")]
+    [InlineData("profile-mismatch")]
+    public void LivePatchRequiresBothPreserveModesAndExactOutputs(string scenario)
+    {
+        using var fixture = new ReportFixture(alreadyCorrect: true);
+        fixture.Report["metadataMode"] = scenario == "metadata-write" ? "write" : "preserve";
+        fixture.Report["bundleVersionMode"] = scenario == "bundle-correct" ? "correct" : "preserve";
+        if (scenario != "correction") fixture.Report["bundleVersion"] = null;
+        if (scenario == "metadata-change") fixture.Game.Write(SessionTransaction.RuntimeMetadataPath, [41]);
+        if (scenario == "bundle-change") fixture.Game.Write(GameFileContract.BundleVersionPath, [42]);
+        if (scenario == "player-change") fixture.Game.Write("SCPSL.exe", [43]);
+        if (scenario == "profile-mismatch") fixture.Report["metadataVersion"] = 32;
+        // The manifest's old stock launcher version must not gate the staged player.
+        using var manifest = JsonDocument.Parse(Manifest.Replace("6000.0.43f1", "6000.0.99f1"));
+        using var report = JsonDocument.Parse(fixture.Report.ToJsonString());
+        ForkPatchEngine.Prepared Validate() => ForkPatchEngine.ValidateResult(report.RootElement, manifest.RootElement,
+            fixture.Game.Root, "6000.0.43f1", fixture.LauncherHash, fixture.Originals, preserveBundle: true);
+        if (scenario != "valid")
+        {
+            Assert.Throws<InvalidDataException>(() => Validate());
+            return;
+        }
+        var result = Validate();
+        Assert.Null(result.BundleVersion);
+        Assert.True(result.MetadataNormalizedForParser);
+        Assert.DoesNotContain(result.Patches, patch => patch.Method == GameFileContract.BundleVersionPatchName);
+        Assert.All(GameFileBackup.PatchPaths, path =>
+            Assert.Equal(FileOps.Hash(Path.Combine(fixture.Game.Root, path)), result.VerifiedFiles[path]));
+    }
+
     [Fact]
     public void AlreadyCorrectBundleVersionRequiresNoReportedChangeAndKeepsItsOutputIdentity()
     {
         using var fixture = new ReportFixture(alreadyCorrect: true);
         var result = fixture.Validate();
-        Assert.Equal("already-correct", result.BundleVersion.Status);
+        Assert.Equal("already-correct", result.BundleVersion!.Status);
         Assert.Equal(fixture.Originals[GameFileContract.BundleVersionPath], result.BundleVersion.Sha256);
         Assert.Equal("already-correct", Assert.Single(result.Patches.Where(patch => patch.Method == GameFileContract.BundleVersionPatchName)).Status);
     }

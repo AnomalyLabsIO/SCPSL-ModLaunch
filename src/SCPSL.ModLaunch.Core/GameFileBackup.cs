@@ -97,19 +97,24 @@ public sealed class GameFileBackup(string root)
     }
 
     internal Task<PatchIdentity> PatchAsync(bool createBackup, string tools, Func<string, Task> patch) =>
-        PatchAsync(createBackup, tools, null, null, (receipt, _) => patch(receipt));
+        PatchAsync(createBackup, tools, null, null, null, (receipt, _) => patch(receipt));
 
     internal Task<PatchIdentity> PatchAsync(bool createBackup, PatchTools tools, Func<string, string, Task> patch) =>
-        PatchAsync(createBackup, tools.Fingerprint, tools.ModPatchVersion, tools.PatchInfoSha256, patch);
+        PatchAsync(createBackup, tools.Fingerprint, tools.ModPatchVersion, tools.PatchInfoSha256, tools.PlayerSha256, patch);
 
     private async Task<PatchIdentity> PatchAsync(bool createBackup, string tools, string? modPatchVersion, string? patchInfoSha256,
-        Func<string, string, Task> patch)
+        string? playerSha256, Func<string, string, Task> patch)
     {
         EnsureIdle();
-        if (createBackup && !IsAvailable()) Create(requireUnstamped: modPatchVersion != null);
+        if (createBackup && !IsAvailable())
+        {
+            if (playerSha256 != null && FileOps.HashEquals(ObserveOne(Live(ModdingPackage.Player)), playerSha256))
+                throw new InvalidDataException("The custom SCPSL.exe is already installed without a backup. Restore the original game files first.");
+            Create(requireUnstamped: modPatchVersion != null);
+        }
         var state = LoadComplete();
         state = FinishRefresh(state);
-        state = FinishWrites(state, null);
+        state = FinishWrites(state);
         state = RecoverPatch(state);
         VerifyOriginals(state);
         var live = Observe(PatchPaths);
@@ -123,6 +128,8 @@ public sealed class GameFileBackup(string root)
 
         string unity = FileOps.Hash(Live("UnityPlayer.dll"));
         if (state.Patch is { } current && current.Tools == tools && current.UnityHash == unity &&
+            FileOps.HashEquals(current.PlayerSha256, playerSha256) &&
+            (playerSha256 == null || MatchesPlayerAndPreservedFiles(live, state.Hashes, playerSha256)) &&
             live.All(file => state.Modded.TryGetValue(file.Key, out string? hash) && FileOps.HashEquals(file.Value, hash)) &&
             (modPatchVersion == null || record is { HasConfiguredPatches: true } &&
                 record.ModPatchVersion == modPatchVersion && FileOps.HashEquals(record.PatchInfoSha256, patchInfoSha256)))
@@ -134,7 +141,7 @@ public sealed class GameFileBackup(string root)
             : [];
         var pending = new PatchIdentity(tools, unity, "", 0, Guid.NewGuid().ToString("N"))
         {
-            ModPatchVersion = modPatchVersion, PatchInfoSha256 = patchInfoSha256,
+            ModPatchVersion = modPatchVersion, PatchInfoSha256 = patchInfoSha256, PlayerSha256 = playerSha256,
             Candidates = candidates.Count == 0 ? null : candidates
         };
         string receipt = Receipt(pending.Attempt);
@@ -144,7 +151,7 @@ public sealed class GameFileBackup(string root)
         VerifyObservation(live);
         var before = live.Where(file => !candidates.ContainsKey(file.Key)).ToDictionary(file => file.Key, file => file.Value);
         state = BeginWrites(state, "patch-inputs", before, before.Keys.ToDictionary(path => path, path => state.Hashes[path]));
-        state = FinishWrites(state, null);
+        state = FinishWrites(state);
         VerifyObservation(PatchInputs(state, pending));
         RequireHash(Live("UnityPlayer.dll"), unity);
         state = state with { PendingPatch = pending, Patch = null };
@@ -153,158 +160,71 @@ public sealed class GameFileBackup(string root)
         return RecoverPatch(state).Patch ?? throw new InvalidDataException("ModPatch did not produce a verified receipt.");
     }
 
-    public void CompleteInstallation(string bootstrap, string bootstrapHash) => CompleteInstallation(bootstrap, bootstrapHash, null);
+    private static bool MatchesPlayerAndPreservedFiles(Dictionary<string, string?> live, Dictionary<string, string?> originals, string playerHash) =>
+        FileOps.HashEquals(live[ModdingPackage.Player], playerHash) &&
+        FileOps.HashEquals(live[SessionTransaction.RuntimeMetadataPath], originals[SessionTransaction.RuntimeMetadataPath]) &&
+        FileOps.HashEquals(live[GameFileContract.BundleVersionPath], originals[GameFileContract.BundleVersionPath]);
 
-    internal void CompleteInstallation(string? bootstrap, string bootstrapHash, IReadOnlyDictionary<string, string>? approvedProxies)
+    public void CompleteInstallation()
     {
         EnsureIdle();
-        if (!IsHash(bootstrapHash)) throw new InvalidDataException("The MelonLoader proxy has no valid SHA-256 identity.");
-        Func<string, string>? resolveBootstrap = bootstrap == null ? null : _ => bootstrap;
-        var state = FinishRefresh(LoadComplete());
-        state = FinishWrites(state, resolveBootstrap);
-        state = RecoverPatch(state);
-        string? legacyProxy = ObserveOne(Live(LegacyProxyPath));
-        if ((legacyProxy != null && !FileOps.HashEquals(legacyProxy, approvedProxies?.GetValueOrDefault(LegacyProxyPath))) ||
-            state.Modded.ContainsKey(LegacyProxyPath) || state.Hashes.GetValueOrDefault(LegacyProxyPath) != null)
-            throw new IOException("The previous version.dll installation must be restored before installing winhttp.dll.");
+        var state = RecoverPatch(FinishWrites(FinishRefresh(LoadComplete())));
         if (state.Patch == null || PatchPaths.Any(path => !FileOps.HashEquals(ObserveOne(Live(path)), state.Modded[path])))
             throw new IOException("The patched game files changed before installation completed.");
 
-        string? proxy = ObserveOne(Live(ProxyPath));
-        bool ownsProxy = IsOwnedProxy(state, ProxyPath, proxy);
-        if ((proxy != null && !ownsProxy &&
-                !FileOps.HashEquals(proxy, approvedProxies?.GetValueOrDefault(ProxyPath))) ||
-            state.Hashes.GetValueOrDefault(ProxyPath) != null)
-            throw new IOException("The existing winhttp.dll is not owned by this ModLaunch installation.");
-        RequireHash(Original(ProxyPath), null);
-        if (legacyProxy != null) RequireHash(Original(LegacyProxyPath), null);
-        if (ownsProxy && proxy != null && !FileOps.HashEquals(proxy, bootstrapHash))
-        {
-            var replaced = approvedProxies?.ToDictionary(file => file.Key, file => file.Value, StringComparer.Ordinal)
-                ?? new Dictionary<string, string>(StringComparer.Ordinal);
-            replaced.TryAdd(ProxyPath, proxy);
-            approvedProxies = replaced;
-        }
-        var displaced = ArchiveDisplacedProxies(approvedProxies);
         var current = RefreshOriginals(ref state, InstallGamePaths, verifyUnchangedBackup: false);
-        current[ProxyPath] = proxy;
-        state.Hashes[ProxyPath] = null;
         var expected = new Dictionary<string, string?>
         {
             ["SL-AC.dll"] = null,
             [GameFileContract.BootConfigPath] = BootReplacement(state) is { } edited
                 ? Convert.ToHexString(SHA256.HashData(edited)) : null
         };
-        if (legacyProxy != null)
-        {
-            current[LegacyProxyPath] = legacyProxy;
-            state.Hashes[LegacyProxyPath] = null;
-            expected[LegacyProxyPath] = null;
-        }
-        expected[ProxyPath] = bootstrapHash;
         if (current.All(file => FileOps.HashEquals(file.Value, expected[file.Key])) &&
             expected.All(file => state.Modded.TryGetValue(file.Key, out var hash) && FileOps.HashEquals(hash, file.Value))) return;
-        FinishWrites(BeginWrites(state, "install", current, expected, displaced), resolveBootstrap);
+        FinishWrites(BeginWrites(state, "install-game", current, expected));
     }
 
-    private Dictionary<string, string>? ArchiveDisplacedProxies(IReadOnlyDictionary<string, string>? approvedProxies)
+    // Old proxies cannot coexist with the player's direct bootstrap. Preserve even an
+    // unrecorded winhttp.dll before removing it, and never claim an unrelated version.dll.
+    private void RetireProxies(State? state, Action<string>? log)
     {
-        if (approvedProxies == null || approvedProxies.Count == 0) return null;
-        foreach (var (path, hash) in approvedProxies)
+        foreach (string relative in new[] { ProxyPath, LegacyProxyPath })
         {
-            if (path is not (ProxyPath or LegacyProxyPath) || !IsHash(hash))
-                throw new InvalidDataException("Invalid MelonLoader proxy migration evidence.");
-            RequireHash(Live(path), hash);
-        }
-        foreach (var (path, hash) in approvedProxies)
-        {
-            string history = ProxyHistory(path, hash);
-            if (ObserveOne(history) == null) FileOps.CopyVerified(Live(path), history, hash);
-            else RequireHash(history, hash);
-        }
-        return approvedProxies.ToDictionary(file => file.Key, file => file.Value, StringComparer.Ordinal);
-    }
-
-    internal string? GetInstalledProxyHash()
-    {
-        if (!File.Exists(StatePath) || ReadState() is not { Complete: true, Write: null, Refresh: null, PendingPatch: null } state)
-            return null;
-        string? live = ObserveOne(Live(ProxyPath));
-        return IsOwnedProxy(state, ProxyPath, live) ? live : null;
-    }
-
-    internal IReadOnlySet<string> GetOwnedProxyPaths()
-    {
-        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (!File.Exists(StatePath) || ReadState() is not { Complete: true } state) return paths;
-        AddProxy(LegacyProxyPath);
-        AddProxy(ProxyPath);
-        return paths;
-
-        void AddProxy(string path)
-        {
-            string? live = ObserveOne(Live(path));
-            if (IsOwnedProxy(state, path, live) ||
-                (live != null && state.Write?.DisplacedProxies?.TryGetValue(path, out string? displaced) == true &&
-                    displaced != null && FileOps.HashEquals(live, displaced) &&
-                    FileOps.HashEquals(ObserveOne(ProxyHistory(path, displaced)), displaced)))
-                paths.Add(path);
+            string? hash = ObserveOne(Live(relative));
+            if (hash == null) continue;
+            if (relative == LegacyProxyPath &&
+                (state == null || !state.Hashes.TryGetValue(relative, out var original) || original != null ||
+                 !FileOps.HashEquals(hash, state.Modded.GetValueOrDefault(relative)) &&
+                 !FileOps.HashEquals(hash, state.Write?.After.GetValueOrDefault(relative)) &&
+                 !FileOps.HashEquals(hash, state.Write?.DisplacedProxies?.GetValueOrDefault(relative))))
+                continue;
+            ArchiveProxy(relative, hash);
+            RequireHash(Live(relative), hash);
+            File.Delete(Live(relative));
+            log?.Invoke($"Removed {relative} from the game directory. Saved a copy in .modlaunch/proxy-history/{hash}.");
         }
     }
 
-    internal bool MigrateLegacyInstallation(string? approvedProxy = null)
+    private void ArchiveProxy(string relative, string hash)
     {
-        EnsureIdle();
-        if (!File.Exists(StatePath) || ReadState() is not { Complete: true } state ||
-            (state.Write is { Kind: "install" } current && current.After.ContainsKey(ProxyPath)) ||
-            (!state.Modded.ContainsKey(LegacyProxyPath) && state.Write?.Before.ContainsKey(LegacyProxyPath) != true))
-            return false;
-
-        string? live = ObserveOne(Live(LegacyProxyPath));
-        bool displaced = live != null && !IsOwnedProxy(state, LegacyProxyPath, live);
-        if (state.Hashes[LegacyProxyPath] != null ||
-            (state.Modded.TryGetValue(LegacyProxyPath, out var modded) &&
-                !FileOps.HashEquals(modded, BundledNativeBootstrap.NativeDllSha256)) ||
-            (state.Write is { Kind: "install" } install && install.After.TryGetValue(LegacyProxyPath, out var pending) &&
-                !FileOps.HashEquals(pending, BundledNativeBootstrap.NativeDllSha256)) ||
-            (displaced && !FileOps.HashEquals(live, approvedProxy)))
-            throw new IOException("The previous version.dll is unexpected. Use Restore originals to review the game directory.");
-
-        Restore(conflicts =>
-        {
-            if (displaced && conflicts.Count == 1 && conflicts[0] == LegacyProxyPath)
-            {
-                ArchiveDisplacedProxies(new Dictionary<string, string> { [LegacyProxyPath] = live! });
-                return true;
-            }
-            throw new IOException("The previous installation has changed files. " +
-                "Use Restore originals to review them: " + string.Join(", ", conflicts));
-        }, clearPendingMelonLoader: false);
-        return true;
+        string history = ProxyHistory(relative, hash);
+        if (ObserveOne(history) == null) FileOps.CopyVerified(Live(relative), history, hash);
+        RequireHash(history, hash);
     }
 
-    private static bool IsOwnedProxy(State state, string path, string? live) =>
-        live != null && (path == ProxyPath || FileOps.HashEquals(live, BundledNativeBootstrap.NativeDllSha256)) &&
-        state.Hashes.TryGetValue(path, out var original) && original == null &&
-        (FileOps.HashEquals(live, state.Modded.GetValueOrDefault(path)) ||
-         state.Write is { Kind: "install" } installing && FileOps.HashEquals(live, installing.After.GetValueOrDefault(path)) ||
-         state.Write is { Kind: "restore" } restoring && FileOps.HashEquals(live, restoring.Before.GetValueOrDefault(path)));
-
-    public bool Restore(Func<IReadOnlyList<string>, bool> confirm) => Restore(confirm, clearPendingMelonLoader: true);
-
-    private bool Restore(Func<IReadOnlyList<string>, bool> confirm, bool clearPendingMelonLoader)
+    public bool Restore(Func<IReadOnlyList<string>, bool> confirm)
     {
         EnsureIdle();
         var state = FinishRefresh(LoadComplete());
         // Explicit Restore can abandon an interrupted install or patch after preflight and confirmation.
         if (state.Write is { Kind: "restore" } restoring)
         {
-            if (clearPendingMelonLoader && !restoring.ClearPendingMelonLoader)
+            if (!restoring.ClearPendingMelonLoader)
             {
                 state = state with { Write = restoring with { ClearPendingMelonLoader = true } };
                 Save(state);
             }
-            FinishWrites(state, null);
+            FinishWrites(state);
             return true;
         }
         if (state.PendingPatch is { VerifiedReceiptSha256: not null }) state = RecoverPatch(state);
@@ -326,29 +246,43 @@ public sealed class GameFileBackup(string root)
         var before = changes.ToDictionary(file => file.Key, file => file.Value);
         var afterRestore = changes.ToDictionary(file => file.Key, file => state.Hashes[file.Key]);
         FinishWrites(BeginWrites(state with { PendingPatch = null }, "restore", before, afterRestore,
-            clearPendingMelonLoader: clearPendingMelonLoader), null);
+            clearPendingMelonLoader: true));
         if (state.PendingPatch is { } abandoned) CleanupAttempt(abandoned);
         return true;
     }
 
-    // Resume an interrupted root write before inspecting game-file hashes for a Steam update.
-    public void RecoverInstallation(Func<string>? bootstrap) =>
-        RecoverInstallationByHash(bootstrap is null ? null : _ => bootstrap());
-
-    internal bool RecoverInstallationByHash(Func<string, string>? bootstrap, bool deferLegacyMigration = false)
+    // Resume old writes before inspecting Steam updates. An interrupted proxy install
+    // still has valid game-file work, but its obsolete DLL must never be reinstalled.
+    public void RecoverInstallation(Action<string>? log = null)
     {
         EnsureIdle();
-        if (!File.Exists(StatePath) || ReadState() is not { Complete: true } state) return false;
-        if (deferLegacyMigration && IsLegacyInstall(state.Write)) return false;
+        if (!File.Exists(StatePath) || ReadState() is not { Complete: true } state)
+        {
+            RetireProxies(null, log);
+            return;
+        }
         state = FinishRefresh(state);
-        if (state.Write?.Kind == "install" && bootstrap == null)
-            throw new IOException("A previous loader installation is unfinished. Use Launch to complete it or Restore to recover the originals.");
-        if (IsLegacyInstall(state.Write))
-            throw new IOException("Use Launch to migrate the previous installation or Restore to recover the originals.");
-        var write = state.Write;
-        state = FinishWrites(state, bootstrap);
-        RecoverPatch(state);
-        return write != null;
+        if (state.Write is { Kind: "install" } legacy)
+        {
+            VerifyOriginals(state);
+            VerifyDisplacedProxies(legacy);
+            RetireProxies(state, log);
+            state = state with { Write = new PendingWrite("install-game",
+                InstallGamePaths.ToDictionary(path => path, path => legacy.Before[path]),
+                InstallGamePaths.ToDictionary(path => path, path => legacy.After[path])) };
+            Save(state);
+        }
+        state = RecoverPatch(FinishWrites(state));
+        RetireProxies(state, log);
+        bool changed = false;
+        foreach (string path in new[] { ProxyPath, LegacyProxyPath })
+        {
+            if (!state.Hashes.TryGetValue(path, out var original) || original != null) continue;
+            state.Hashes.Remove(path);
+            state.Modded.Remove(path);
+            changed = true;
+        }
+        if (changed) Save(state);
     }
 
     private State RecoverPatch(State state)
@@ -388,6 +322,9 @@ public sealed class GameFileBackup(string root)
         var result = ReadReceipt(receiptBytes);
         if (result.Files.Any(file => !FileOps.HashEquals(live[file.RelativePath], file.Sha256)))
             throw new InvalidDataException("The interrupted Patch receipt does not match the live game files. Use Restore before retrying.");
+        if (pending.PlayerSha256 != null && (result.BundleVersion != null ||
+            !MatchesPlayerAndPreservedFiles(live, inputs, pending.PlayerSha256)))
+            throw new InvalidDataException("The selected player or preserved game files do not match the patch inputs.");
         if (pending.ModPatchVersion != null)
         {
             var record = GameAssemblyPatchRecord.Read(Live(GameAssembly));
@@ -584,37 +521,30 @@ public sealed class GameFileBackup(string root)
         return state;
     }
 
-    private State FinishWrites(State state, Func<string, string>? resolveBootstrap)
+    private State FinishWrites(State state)
     {
         if (state.Write is not { } write) return state;
-        if (IsLegacyInstall(write))
+        if (write.Kind == "install")
             throw new IOException("Use Launch to migrate the previous installation or Restore to recover the originals.");
         VerifyOriginals(state);
         VerifyDisplacedProxies(write);
         if (write.ClearPendingMelonLoader)
         {
-            if (Directory.Exists(Live(PersistentInstallation.PendingRuntimePath)))
+            if (Directory.Exists(Live(PersistentInstallation.PendingRuntimePath)) || Directory.Exists(Live(PersistentInstallation.LegacyPendingRuntimePath)))
                 throw new IOException("A directory occupies the pending MelonLoader installation file.");
             CheckDestination(PersistentInstallation.PendingRuntimePath);
+            CheckDestination(PersistentInstallation.LegacyPendingRuntimePath);
         }
         var live = Observe(write.After.Keys);
         byte[]? boot = null;
-        string? bootstrap = null;
         foreach (var (path, hash) in write.After)
         {
             if (FileOps.HashEquals(live[path], hash)) continue;
             if (!FileOps.HashEquals(live[path], write.Before[path]))
                 throw new IOException($"Unexplained change during {write.Kind}: {path}. Use Restore before retrying.");
             CheckDestination(path);
-            if (hash == null || write.Kind != "install") continue;
-            if (path == ProxyPath)
-            {
-                if (resolveBootstrap == null)
-                    throw new IOException("The pending installation requires its verified winhttp.dll. Use Launch to finish it or Restore to recover the originals.");
-                bootstrap = resolveBootstrap(hash);
-                RequireHash(bootstrap, hash);
-            }
-            else if (path == GameFileContract.BootConfigPath)
+            if (hash == null || write.Kind != "install-game") continue;
+            if (path == GameFileContract.BootConfigPath)
             {
                 boot = BootReplacement(state);
                 if (boot == null || !FileOps.HashEquals(Convert.ToHexString(SHA256.HashData(boot)), hash))
@@ -626,36 +556,33 @@ public sealed class GameFileBackup(string root)
         {
             RequireHash(Live(path), live[path]);
             if (FileOps.HashEquals(live[path], hash)) continue;
-            if (hash == null) File.Delete(Live(path));
-            else if (write.Kind != "install") FileOps.CopyVerified(Original(path), Live(path), hash);
-            else if (path == ProxyPath) FileOps.CopyVerified(bootstrap!, Live(path), hash);
+            if (hash == null)
+            {
+                if (path is ProxyPath or LegacyProxyPath) ArchiveProxy(path, live[path]!);
+                File.Delete(Live(path));
+            }
+            else if (write.Kind != "install-game") FileOps.CopyVerified(Original(path), Live(path), hash);
             else FileOps.WriteBytes(Live(path), boot!);
             RequireHash(Live(path), hash);
         }
 
         if (write.Kind == "restore")
         {
-            if (write.ClearPendingMelonLoader) File.Delete(Live(PersistentInstallation.PendingRuntimePath));
+            if (write.ClearPendingMelonLoader)
+            {
+                File.Delete(Live(PersistentInstallation.PendingRuntimePath));
+                File.Delete(Live(PersistentInstallation.LegacyPendingRuntimePath));
+            }
             if (state.Hashes.TryGetValue(LegacyProxyPath, out var original) && original == null)
                 state.Hashes.Remove(LegacyProxyPath);
             state = state with { Patch = null, ModdedValues = [] };
         }
-        if (write.Kind == "install")
-        {
+        if (write.Kind == "install-game")
             foreach (var file in write.After) state.Modded[file.Key] = file.Value;
-            if (write.After.ContainsKey(LegacyProxyPath))
-            {
-                state.Hashes.Remove(LegacyProxyPath);
-                state.Modded.Remove(LegacyProxyPath);
-            }
-        }
         state = state with { Write = null };
         Save(state);
         return state;
     }
-
-    private static bool IsLegacyInstall(PendingWrite? write) =>
-        write is { Kind: "install" } && !write.After.ContainsKey(ProxyPath);
 
     private void VerifyDisplacedProxies(PendingWrite? write)
     {
@@ -701,18 +628,22 @@ public sealed class GameFileBackup(string root)
         {
             "restore" => originals.Keys.AsEnumerable(),
             "patch-inputs" => PatchPaths.AsEnumerable(),
+            "install-game" => InstallGamePaths.AsEnumerable(),
             "install" when proxy == ProxyPath => MigrationInstallPaths.AsEnumerable(),
             "install" => LegacyInstallPaths.AsEnumerable(),
             _ => Array.Empty<string>()
         };
-        return write.Kind is "restore" or "patch-inputs" or "install" &&
+        return write.Kind is "restore" or "patch-inputs" or "install" or "install-game" &&
             (!write.ClearPendingMelonLoader || write.Kind == "restore") &&
             ValidMap(write.Before, allowed) && ValidMap(write.After, allowed) &&
             write.Before.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(write.After.Keys) &&
             write.After.Keys.All(originals.ContainsKey) &&
             (write.Kind == "install"
                 ? ValidInstallWrite(write, originals, proxy)
-                : write.DisplacedProxies == null && write.After.All(file => FileOps.HashEquals(file.Value, originals[file.Key])));
+                : write.DisplacedProxies == null && (write.Kind == "install-game"
+                    ? write.After.Count == InstallGamePaths.Length && write.After["SL-AC.dll"] == null &&
+                        (write.After[GameFileContract.BootConfigPath] == null) == (originals[GameFileContract.BootConfigPath] == null)
+                    : write.After.All(file => FileOps.HashEquals(file.Value, originals[file.Key]))));
     }
 
     private static bool ValidInstallWrite(PendingWrite write, Dictionary<string, string?> originals, string proxy)
@@ -734,6 +665,7 @@ public sealed class GameFileBackup(string root)
 
     private static bool ValidPatch(PatchIdentity patch, bool completed) =>
         IsHash(patch.UnityHash) && IsHash(patch.Tools) && Guid.TryParseExact(patch.Attempt, "N", out _) &&
+        (patch.PlayerSha256 == null || patch.ModPatchVersion != null && IsHash(patch.PlayerSha256)) &&
         (patch.GameVersion == null || Version.TryParse(patch.GameVersion, out _)) &&
         (patch.ModPatchVersion == null ? patch.PatchInfoSha256 == null :
             !string.IsNullOrWhiteSpace(patch.ModPatchVersion) && IsHash(patch.PatchInfoSha256)) &&
@@ -788,6 +720,20 @@ public sealed class GameFileBackup(string root)
             if (File.Exists(parent)) throw new IOException($"A file occupies a required game directory: {parent}");
     }
 
+    public void VerifyLaunch(Action<string> log)
+    {
+        EnsureIdle();
+        RetireProxies(null, log);
+        var state = LoadComplete();
+        if (state.Patch?.PlayerSha256 == null || state.Write != null || state.PendingPatch != null || state.Refresh != null)
+            throw new IOException("Game preparation is incomplete.");
+        RequireHash(Live(ModdingPackage.Player), state.Patch.PlayerSha256);
+        if (File.Exists(Live(ProxyPath)) || File.Exists(Live(LegacyProxyPath)) || File.Exists(Live(RuntimeInstallation.BootstrapPluginPath)))
+            throw new IOException("A legacy proxy or bootstrap plugin appeared during preparation. Restart ModLaunch to check it.");
+        if (!File.Exists(Live(RuntimeInstallation.Bootstrap)))
+            throw new FileNotFoundException($"The loader is missing {RuntimeInstallation.Bootstrap}.");
+    }
+
     public void EnsureIdle()
     {
         string journal = FileOps.SafePath(root, ".modlaunch/session.json");
@@ -810,6 +756,8 @@ public sealed class GameFileBackup(string root)
         public string? ModPatchVersion { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? PatchInfoSha256 { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? PlayerSha256 { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public Dictionary<string, string?>? Candidates { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

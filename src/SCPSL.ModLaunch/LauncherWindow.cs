@@ -1,4 +1,5 @@
 using SCPSL.ModLaunch.Core;
+using SCPSL.ModLaunch.Core.Provisioning;
 
 namespace SCPSL.ModLaunch;
 
@@ -38,6 +39,8 @@ internal sealed class LauncherWindow : Form
         HeaderStyle = ColumnHeaderStyle.Nonclickable, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Detected MelonLoader mods"
     };
     private readonly CheckBox checkUpdates = new() { Text = "Check for updates", Checked = true, AutoSize = true, FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat, UseVisualStyleBackColor = SystemInformation.HighContrast, Margin = new Padding(0, 10, 0, 14) };
+    private readonly CheckBox fastResources = new() { Text = "FastResources", AutoSize = true, Margin = new Padding(22, 10, 0, 14) };
+    private readonly bool initialFastResources;
     private readonly ThemeButton launch = ActionButton("Launch", "Launch game");
     private readonly Button prepare = ActionButton("Patch", "Back up game files and patch this installation");
     private readonly Button restore = ActionButton("Restore originals", "Restore original game files");
@@ -51,6 +54,7 @@ internal sealed class LauncherWindow : Form
 
     internal GuiLaunchAction? SelectedAction { get; private set; }
     internal bool CheckForUpdates => checkUpdates.Checked;
+    internal bool? EnableFastResources => fastResources.Checked == initialFastResources ? null : fastResources.Checked;
 
     internal LauncherWindow(string root)
     {
@@ -101,7 +105,11 @@ internal sealed class LauncherWindow : Form
         layout.Controls.Add(modCount, 0, 3);
         foreach (var column in ModColumns) mods.Columns.Add(column.Header, column.Width);
         layout.Controls.Add(mods, 0, 4);
-        layout.Controls.Add(checkUpdates, 0, 5);
+        initialFastResources = fastResources.Checked = FastResources.IsEnabled(root);
+        toolTip.SetToolTip(fastResources, "On Launch, enable or restore background audio loading. Changes affect all starts of this game copy.");
+        var options = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
+        options.Controls.AddRange([checkUpdates, fastResources]);
+        layout.Controls.Add(options, 0, 5);
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true, Margin = Padding.Empty };
         actions.Controls.AddRange([launch, prepare, restore]);
         layout.Controls.Add(actions, 0, 6);
@@ -223,8 +231,8 @@ internal sealed class LauncherWindow : Form
             mods.OwnerDraw = theme == LauncherTheme.Dark && !SystemInformation.HighContrast;
             foreach (ListViewItem item in mods.Items) ApplyCompatibilityStyle(item, palette);
             ApplyLaunchStyle();
-            checkUpdates.FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat;
-            checkUpdates.UseVisualStyleBackColor = SystemInformation.HighContrast;
+            fastResources.FlatStyle = checkUpdates.FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat;
+            fastResources.UseVisualStyleBackColor = checkUpdates.UseVisualStyleBackColor = SystemInformation.HighContrast;
             themeToggle.ShowSun = theme == LauncherTheme.Dark;
             themeToggle.AccessibleName = themeToggle.ShowSun ? "Switch to light theme" : "Switch to dark theme";
             themeToggle.AccessibleDescription = "Change the launcher theme and remember the selection.";

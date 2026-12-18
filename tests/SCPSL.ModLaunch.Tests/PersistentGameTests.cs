@@ -1,13 +1,8 @@
-using System.Buffers.Binary;
-using System.IO.Compression;
-using System.Net;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using SCPSL.ModLaunch.Core;
 using SCPSL.ModLaunch.Core.Provisioning;
-using SCPSL.ModLaunch.ModPatch.Headless;
 using Xunit;
 
 namespace SCPSL.ModLaunch.Tests;
@@ -21,266 +16,143 @@ public sealed class PersistentGameTests
     private const string Boot = GameFileContract.BootConfigPath;
 
     [Fact]
-    public void PatchVerificationAllowsOnlyTheProfileSelectedMetadataHeaderChange()
-    {
-        using var game = new TestGame();
-        byte[] original = [0xaf, 0x1b, 0xb1, 0xfa, 23, 0, 0, 0, 17, 18, 19];
-        game.Write(".modlaunch/backup/" + Metadata, original);
-        string backup = Path.Combine(game.Root, ".modlaunch/backup", Metadata);
-        var hashes = new Dictionary<string, string> { [Metadata] = FileOps.Hash(backup) };
-        byte[] patched = (byte[])original.Clone();
-        BinaryPrimitives.WriteInt32LittleEndian(patched.AsSpan(4), 39);
-        game.Write(Metadata, patched);
-        using var profile = JsonDocument.Parse("""{"metadataVersion":39}""");
-        Assert.True(ForkPatchEngine.VerifyMetadata(game.Root, backup, hashes, profile.RootElement));
-        patched[9] = 81;
-        game.Write(Metadata, patched);
-        Assert.Throws<InvalidDataException>(() => ForkPatchEngine.VerifyMetadata(game.Root, backup, hashes, profile.RootElement));
-    }
-
-    [Theory]
-    [InlineData(false, "6000.4.11f1", null, null)]
-    [InlineData(true, "6000.4.11f1", null, null)]
-    [InlineData(false, "6000.0.43f1", null, null)]
-    [InlineData(false, "6000.4.11f1", "winhttp.dll", null)]
-    [InlineData(false, "6000.4.11f1", "version.dll", null)]
-    [InlineData(true, "6000.4.11f1", "version.dll", null)]
-    [InlineData(false, "6000.4.11f1", null, false)]
-    [InlineData(false, "6000.4.11f1", null, true)]
-    public async Task LauncherPreparationDeploysBootstrapPluginWithStockMelonLoader(bool upgrade, string unityVersion,
-        string? externalProxy, bool? interruptedPreviousAlpha)
+    public async Task PatchLaunchOfflineReuseUpdatesAndRestoreUseOnePlayerAndOneBootstrap()
     {
         using var game = NewRecordGame();
-        var repository = new DirectoryInfo(AppContext.BaseDirectory);
-        while (repository != null && !File.Exists(Path.Combine(repository.FullName, "SCPSL-ModLaunch.sln")))
-            repository = repository.Parent;
-        Assert.NotNull(repository);
-        string vendor = Path.Combine(repository!.FullName, "vendor");
-        const string legacy = ".modlaunch/patching-tools/bundled/SCPSL-ModLaunch.ModPatch.Headless.exe";
-        const string pluginPath = "Plugins/SCPSL.ML.Bootstrap.dll";
-        const string loaderPath = "MelonLoader/net6/MelonLoader.dll";
-        game.Write(legacy, [19]);
-        var actions = new List<string>();
-        using var transport = new UpdateProbe();
-        using var http = new HttpClient(transport);
-        using var companion = ZipEntry("SCPSL-ModLaunch.ModPatch.Headless.exe", [1, 2, 3]);
-        byte[] plugin = [5, 6, 7];
-        const int firstNightly = 2678;
-        transport.Build = firstNightly;
-        byte[] alpha = MelonLoaderFixture.Archive(firstNightly);
-        string stockLoaderHash;
-        using (var archive = new ZipArchive(new MemoryStream(alpha)))
-        using (var loader = archive.GetEntry(loaderPath)!.Open())
-        using (var hash = SHA256.Create())
-            stockLoaderHash = Convert.ToHexString(hash.ComputeHash(loader));
-        Stream? Embedded(string resource) => resource switch
-        {
-            "SCPSL.ModPatch.dotnet6.0.zip" => File.OpenRead(Path.Combine(vendor, "ModPatch", resource)),
-            "adapter-bundled.zip" => new MemoryStream(companion.ToArray()),
-            PersistentInstallation.BootstrapPluginResource => new MemoryStream(plugin),
-            _ => null
-        };
-        var tools = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), http, Embedded, _ => { }, _ => StampedTools.ModPatchVersion);
-        string runtime = Path.Combine(game.Root, "fake-dotnet");
-        var launch = new PersistentInstallation(game.Root, tools, Embedded, _ => { },
-            () => new HostRuntimeInfo(runtime, Path.Combine(runtime, "host/fxr/6.0.36/hostfxr.dll"), new Version(6, 0, 36)),
+        using var feed = new ModdingFeed();
+        using var http = new HttpClient(feed);
+        const string loader = "MelonLoader/net6/MelonLoader.dll";
+        const string interop = "MelonLoader/Il2CppAssemblies/cached.dll";
+        const string winHttp = "winhttp.dll";
+        string PathOf(string name) => Path.Combine(game.Root, name);
+        var tools = new PersistentTools(PathOf(".modlaunch"), http, feed.Embedded, _ => { }, _ => StampedTools.ModPatchVersion);
+        int patches = 0;
+        var installer = new PersistentInstallation(game.Root, tools, feed.Embedded, _ => { },
+            () => new HostRuntimeInfo(game.Root, PathOf("host/fxr/6/hostfxr.dll"), new Version(6, 0)),
             async (_, args, target, _, _, _, _) =>
             {
                 string[] options = args.ToArray();
                 string Value(string name) => options[Array.IndexOf(options, name) + 1];
+                Assert.Equal("patch-live", options[0]);
                 Assert.Equal(game.Root, target);
                 Assert.Equal(game.Root, Value("--game-dir"));
-                actions.Add(options[0]);
-                Assert.Equal("patch-live", options[0]);
-                string receipt = Value("--result");
-                string reportDirectory = Path.Combine(game.Root, ".modlaunch", "patch-reports");
-                Assert.Equal(reportDirectory, Path.GetDirectoryName(receipt));
-                Assert.True(Directory.Exists(reportDirectory));
                 Assert.Equal(FileOps.SafePath(game.Root, ".modlaunch/backup/" + Metadata), Value("--original-metadata"));
-                await ApplyPatch(game, receipt, unityVersion, StampedTools with
+                string player = Value("--clean-launcher");
+                Assert.StartsWith(PathOf(".modlaunch"), player);
+                Assert.Equal(Value("--clean-launcher-sha256"), FileOps.Hash(player));
+                Assert.Equal(game.Originals["SCPSL.exe"], File.ReadAllBytes(PathOf("SCPSL.exe")));
+                Assert.Equal(game.Originals["SCPSL.exe"], File.ReadAllBytes(PathOf(".modlaunch/backup/SCPSL.exe")));
+                Assert.False(File.Exists(PathOf(winHttp)));
+                patches++;
+                await ApplyPatch(game, Value("--result"), selected: StampedTools with
                 {
                     ModPatchVersion = Value("--modpatch-version"), PatchInfoSha256 = Value("--patch-info-sha256")
-                });
+                }, player: File.ReadAllBytes(player));
                 return "";
             });
+        Task Prepare(bool patch = false, bool updates = false) => installer.PrepareAsync(patch, true, updates, _ => false, default);
+        var backup = new GameFileBackup(game.Root);
+        game.Write(winHttp, [99]);
+        await Prepare(patch: true);
+        Assert.False(File.Exists(PathOf(winHttp)));
+        Assert.Equal(ModdingFeed.Player("player"), File.ReadAllBytes(PathOf("SCPSL.exe")));
+        Assert.False(Directory.Exists(PathOf("MelonLoader")));
+        Assert.False(File.Exists(PathOf(FastResources.Executable)));
+        Assert.Equal(1, patches);
+        game.Write(interop, [12]);
+        game.Write(RuntimeInstallation.GeneratorConfig, [13]);
+        // An alpha upgrade journal may describe the new plugin while the old one is still installed.
+        const string plugin = RuntimeInstallation.BootstrapPluginPath;
+        game.Write(plugin, [65]);
+        string oldPlugin = FileOps.Hash(PathOf(plugin));
+        game.Write($".modlaunch/bootstrap/{oldPlugin}/SCPSL.ML.Bootstrap.dll", [65]);
+        FileOps.WriteJson(PathOf(".modlaunch/runtime-owner.json"), new RuntimeOwnership
+        {
+            SchemaVersion = 3, OwnedPaths = [plugin], InstalledPaths = [plugin],
+            Files = [new PreparedFile(plugin, PersistentTools.Hash([66]))]
+        });
+        FileOps.WriteJson(PathOf(PersistentInstallation.LegacyPendingRuntimePath), new { pluginSha256 = PersistentTools.Hash([66]) });
+        await Prepare();
+        Assert.False(File.Exists(PathOf(PersistentInstallation.LegacyPendingRuntimePath)));
+        backup.VerifyLaunch(_ => { });
+        game.Write(plugin, [55]);
+        Assert.Throws<IOException>(() => backup.VerifyLaunch(_ => { }));
+        Assert.Equal(new byte[] { 55 }, File.ReadAllBytes(PathOf(plugin)));
+        File.Delete(PathOf(plugin));
+        Assert.True(File.Exists(PathOf(RuntimeInstallation.Bootstrap)));
+        Assert.True(File.Exists(PathOf(FastResources.Executable)));
+        Assert.False(File.Exists(PathOf(RuntimeInstallation.BootstrapPluginPath)));
+        Assert.False(File.Exists(PathOf(winHttp)));
+        Assert.Equal("loader", File.ReadAllText(PathOf(loader)));
+        Assert.Empty(feed.Requests);
+        var writeTime = File.GetLastWriteTimeUtc(PathOf(loader));
+        game.Write(RuntimeInstallation.Bootstrap, [45]); // a separately updated bootstrap is allowed
+        game.Write(winHttp, [35]);
+        await Prepare();
+        Assert.False(File.Exists(PathOf(winHttp)));
+        Assert.Equal(writeTime, File.GetLastWriteTimeUtc(PathOf(loader)));
+        Assert.Equal(new byte[] { 45 }, File.ReadAllBytes(PathOf(RuntimeInstallation.Bootstrap)));
+        File.Delete(PathOf(RuntimeInstallation.Bootstrap));
+        Assert.Throws<FileNotFoundException>(() => backup.VerifyLaunch(_ => { }));
+        await Prepare();
+        Assert.True(File.Exists(PathOf(RuntimeInstallation.Bootstrap)));
+        Assert.Equal(1, patches);
 
-        Assert.False(Directory.Exists(Path.Combine(game.Root, ".modlaunch", "patch-reports")));
-        bool lifecycle = !upgrade && externalProxy == null && interruptedPreviousAlpha == null && unityVersion == "6000.4.11f1";
-        if (lifecycle)
-        {
-            transport.Build = null;
-            await Assert.ThrowsAsync<InvalidDataException>(() => launch.PrepareAsync(false, true, false, _ => false, default));
-            Assert.Empty(actions);
-            Assert.False(new GameFileBackup(game.Root).IsAvailable());
-            Assert.Equal(game.Originals[Assembly], File.ReadAllBytes(Path.Combine(game.Root, Assembly)));
-            transport.Build = firstNightly;
-            transport.Requests.Clear();
-        }
-        await launch.PrepareAsync(true, true, false, _ => false, default);
-        Assert.Empty(transport.Requests);
-        Assert.Equal(new[] { "patch-live" }, actions);
-        Assert.False(File.Exists(Path.Combine(game.Root, pluginPath)));
-        Assert.False(Directory.Exists(Path.Combine(game.Root, "MelonLoader")));
-        Assert.False(Directory.Exists(Path.Combine(game.Root, ".modlaunch/tools/MelonLoader")));
-        if (upgrade)
-        {
-            game.Write("version.dll", File.ReadAllBytes(Path.Combine(vendor, "native-bootstrap-pr13/version.dll")));
-            string statePath = Path.Combine(game.Root, ".modlaunch/backup-state.json");
-            var prior = JsonNode.Parse(File.ReadAllText(statePath))!;
-            prior["hashes"]!["version.dll"] = null;
-            prior["moddedValues"]!["version.dll"] = BundledNativeBootstrap.NativeDllSha256;
-            File.WriteAllText(statePath, prior.ToJsonString());
-            FileOps.WriteJson(Path.Combine(game.Root, ".modlaunch/runtime-owner.json"), new RuntimeOwnership { SchemaVersion = 2 });
-            game.Write("UserData/Loader.cfg", Encoding.UTF8.GetBytes("[unityengine]\nforce_offline_generation = true\n"));
-        }
-        byte[] oldLoader = [11, 12, 13];
-        byte[] oldPlugin = [14, 15, 16];
-        byte[]? oldProxy = null;
-        const string winHttp = GameFileBackup.ProxyPath;
-        string previousArchive = Path.Combine(vendor, "MelonLoader", "MelonLoader-0.7.4.2673.x64.zip");
-        if (interruptedPreviousAlpha is { } interrupted)
-        {
-            string previousStage = Path.Combine(game.Root, ".modlaunch/previous-runtime");
-            Directory.CreateDirectory(previousStage);
-            var previous = MelonLoaderSource.LegacyPreviousBuild;
-            Assert.Equal(previous.ProxySha256, ArtifactCache.ExtractMelonRuntime(previousArchive, previousStage, winHttp));
-            FileOps.WriteBytes(Path.Combine(previousStage, pluginPath), oldPlugin);
-            RuntimeInstallation.InstallPersistentRuntime(game.Root, previousStage, PersistentTools.Inventory(previousStage).ToArray(),
-                PersistentInstallation.Fingerprint(previous, PersistentTools.Hash(oldPlugin)));
+        feed.Publish("player", "new loader");
+        await Prepare(updates: true);
+        Assert.Equal(1, patches);
+        Assert.Equal("new loader", File.ReadAllText(PathOf(loader)));
+        var release = FileOps.ReadJson<ModdingRelease>(PathOf(".modlaunch/tools/SCPSL.Modding/release.json"));
+        Assert.Equal(release.ArchiveSha256, RuntimeInstallation.ReadOwnership(game.Root).Fingerprint);
 
-            oldProxy = MelonArchiveEntry(previousArchive, winHttp);
-            string previousBootstrap = $".modlaunch/bootstrap/{previous.ProxySha256}/winhttp.bin";
-            game.Write(previousBootstrap, oldProxy);
-            new GameFileBackup(game.Root).CompleteInstallation(Path.Combine(game.Root, previousBootstrap), previous.ProxySha256);
-            if (interrupted)
-            {
-                string statePath = Path.Combine(game.Root, ".modlaunch/backup-state.json");
-                var state = JsonNode.Parse(File.ReadAllText(statePath))!;
-                var before = new JsonObject();
-                var after = new JsonObject();
-                foreach (string path in new[] { "SL-AC.dll", Boot, winHttp })
-                {
-                    before[path] = state["hashes"]![path]?.GetValue<string>();
-                    after[path] = state["moddedValues"]![path]?.GetValue<string>();
-                    state["moddedValues"]!.AsObject().Remove(path);
-                }
-                state["write"] = new JsonObject { ["kind"] = "install", ["before"] = before, ["after"] = after };
-                File.WriteAllText(statePath, state.ToJsonString());
-                File.Delete(Path.Combine(game.Root, winHttp));
-            }
-        }
-        else if (externalProxy != null)
-        {
-            string installedArchive = externalProxy == "version.dll"
-                ? Path.Combine(vendor, "MelonLoader", "MelonLoader-0.7.3.x64.zip") : previousArchive;
-            oldProxy = MelonArchiveEntry(installedArchive, externalProxy);
-            game.Write(externalProxy, oldProxy);
-            game.Write(loaderPath, oldLoader);
-            game.Write(pluginPath, oldPlugin);
-        }
-        const string legacyRuntime = ".modlaunch/tools/MelonLoader/MelonLoader/net6/MelonLoader.dll";
-        game.Write(legacyRuntime, [37]);
-        if (interruptedPreviousAlpha == false)
-        {
-            transport.Requests.Clear();
-            await launch.PrepareAsync(false, true, false, _ => false, default);
-            Assert.Empty(transport.Requests);
-            Assert.Equal(MelonLoaderSource.LegacyPreviousBuild.ProxySha256, FileOps.Hash(Path.Combine(game.Root, winHttp)));
-        }
-        await launch.PrepareAsync(false, true, externalProxy != null || interruptedPreviousAlpha != null, _ => false, default);
-        Assert.False(Directory.Exists(Path.Combine(game.Root, "MelonLoader/Il2CppAssemblies")));
-        Assert.False(File.Exists(Path.Combine(game.Root, "version.dll")));
-        Assert.Equal(PersistentTools.Hash(MelonLoaderFixture.Proxy(firstNightly)), FileOps.Hash(Path.Combine(game.Root, "winhttp.dll")));
-        Assert.Equal(stockLoaderHash, FileOps.Hash(Path.Combine(game.Root, loaderPath)));
-        Assert.Equal(plugin, File.ReadAllBytes(Path.Combine(game.Root, pluginPath)));
-        Assert.True(File.Exists(Path.Combine(game.Root, "MelonLoader/net6/Il2CppInterop.Generator.dll")));
-        Assert.Contains(transport.Requests, path => path.Contains("/actions/workflows/5411546/runs", StringComparison.Ordinal));
-        if (externalProxy != null)
-        {
-            Assert.Contains(transport.Requests, path => path.EndsWith("/releases/latest", StringComparison.Ordinal));
-            Assert.Contains(transport.Requests, path => path.EndsWith("/commits", StringComparison.Ordinal));
-            string loaderHash = Convert.ToHexString(SHA256.HashData(oldLoader));
-            string pluginHash = Convert.ToHexString(SHA256.HashData(oldPlugin));
-            Assert.Equal(oldLoader, File.ReadAllBytes(Path.Combine(game.Root, ".modlaunch/runtime-history", loaderHash, loaderPath + ".bak")));
-            Assert.Equal(oldPlugin, File.ReadAllBytes(Path.Combine(game.Root, ".modlaunch/runtime-history", pluginHash, pluginPath + ".bak")));
-        }
-        if (oldProxy != null)
-        {
-            string proxyHash = Convert.ToHexString(SHA256.HashData(oldProxy));
-            Assert.Equal(oldProxy, File.ReadAllBytes(Path.Combine(game.Root, ".modlaunch/proxy-history", proxyHash, (externalProxy ?? winHttp) + ".bak")));
-        }
-        if (upgrade) Assert.Contains("force_offline_generation = false", File.ReadAllText(Path.Combine(game.Root, "UserData/Loader.cfg")));
-        game.Write("MelonLoader/Il2CppAssemblies/fixture.dll", [42]);
-        var paths = GameFileBackup.PatchPaths.Concat(["winhttp.dll", loaderPath, pluginPath]).ToArray();
-        foreach (string path in paths)
-            File.SetLastWriteTimeUtc(Path.Combine(game.Root, path), new DateTime(2019, 1, 1, 0, 0, 0, DateTimeKind.Utc));
-        var writes = paths.Select(path => File.GetLastWriteTimeUtc(Path.Combine(game.Root, path))).ToArray();
-        if (lifecycle)
-        {
-            foreach (string zip in Directory.EnumerateFiles(Path.Combine(game.Root, ".modlaunch/tools/MelonLoader"), "*.zip", SearchOption.AllDirectories))
-                File.Delete(zip);
-        }
-        transport.Requests.Clear();
-        await launch.PrepareAsync(false, true, false, _ => false, default);
-        Assert.Empty(transport.Requests);
-        Assert.Equal(upgrade ? new[] { "patch-live", "patch-live" } : new[] { "patch-live" }, actions);
-        Assert.Equal(writes, paths.Select(path => File.GetLastWriteTimeUtc(Path.Combine(game.Root, path))).ToArray());
-        string ownerMarker = Path.Combine(game.Root, ".modlaunch/runtime-owner.json");
-        string fingerprint = FileOps.ReadJson<RuntimeOwnership>(ownerMarker).Fingerprint;
-        plugin = [8, 9, 10];
-        await launch.PrepareAsync(false, true, false, _ => false, default);
-        var owner = FileOps.ReadJson<RuntimeOwnership>(ownerMarker);
-        Assert.NotEqual(fingerprint, owner.Fingerprint);
-        Assert.Contains(pluginPath, owner.OwnedPaths);
-        Assert.Equal(plugin, File.ReadAllBytes(Path.Combine(game.Root, pluginPath)));
-        Assert.Equal(stockLoaderHash, FileOps.Hash(Path.Combine(game.Root, loaderPath)));
-        Assert.Equal("user owned Plugins/plugin.dll", File.ReadAllText(Path.Combine(game.Root, "Plugins/plugin.dll")));
-        Assert.Equal(upgrade ? new[] { "patch-live", "patch-live" } : new[] { "patch-live" }, actions);
-        Assert.Empty(Directory.GetFiles(game.Root, "*.lnk"));
-        Assert.False(Directory.Exists(Path.Combine(game.Root, ".modlaunch/prepared")));
-        Assert.Equal(new byte[] { 19 }, File.ReadAllBytes(Path.Combine(game.Root, legacy)));
-        Assert.Equal(new byte[] { 37 }, File.ReadAllBytes(Path.Combine(game.Root, legacyRuntime)));
-        if (lifecycle)
-        {
-            transport.Build = null;
-            await launch.PrepareAsync(false, true, true, _ => false, default);
-            Assert.Equal(firstNightly, FileOps.ReadJson<RuntimeOwnership>(ownerMarker).MelonLoader!.Version.Revision);
-            transport.Build = firstNightly + 1;
-            transport.Malformed = true;
-            await launch.PrepareAsync(false, true, true, _ => false, default);
-            Assert.Equal(firstNightly, FileOps.ReadJson<RuntimeOwnership>(ownerMarker).MelonLoader!.Version.Revision);
-            transport.Malformed = false;
-            await launch.PrepareAsync(false, true, true, _ => false, default);
-            var updated = FileOps.ReadJson<RuntimeOwnership>(ownerMarker).MelonLoader!;
-            Assert.Equal(firstNightly + 1, updated.Version.Revision);
-            Assert.Equal(updated.ProxySha256, FileOps.Hash(Path.Combine(game.Root, winHttp)));
+        // Simulate an interruption with one partially written runtime file and a newer release available.
+        FileOps.WriteJson(PathOf(PersistentInstallation.PendingRuntimePath), release);
+        game.Write(loader, [77]);
+        feed.Tag = "new-player";
+        feed.Publish("other player", "future loader");
+        feed.Requests.Clear();
+        await Prepare(updates: true);
+        Assert.DoesNotContain(feed.Requests, path => path.Contains("SCPSL.Modding/"));
+        Assert.False(File.Exists(PathOf(PersistentInstallation.PendingRuntimePath)));
+        Assert.Equal("new loader", File.ReadAllText(PathOf(loader)));
+        Assert.Equal(1, patches);
 
-            string pending = Path.Combine(game.Root, PersistentInstallation.PendingRuntimePath);
-            FileOps.WriteJson(pending, new { Build = updated, PluginSha256 = PersistentTools.Hash(plugin) });
-            game.Write(loaderPath, [99]);
-            transport.Build = firstNightly + 2;
-            transport.Requests.Clear();
-            await launch.PrepareAsync(false, true, true, _ => false, default);
-            Assert.DoesNotContain(transport.Requests, path => path.Contains("/actions/", StringComparison.Ordinal));
-            Assert.False(File.Exists(pending));
-            Assert.Equal(updated, FileOps.ReadJson<RuntimeOwnership>(ownerMarker).MelonLoader);
-            Assert.Equal(updated.Version, MelonLoaderSource.TryReadRuntimeVersion(Path.Combine(game.Root, loaderPath)));
-
-            await launch.PrepareAsync(false, true, true, _ => false, default);
-            Assert.Equal(firstNightly + 2, FileOps.ReadJson<RuntimeOwnership>(ownerMarker).MelonLoader!.Version.Revision);
-        }
-        Assert.True(new GameFileBackup(game.Root).Restore(_ => false));
-        Assert.False(File.Exists(Path.Combine(game.Root, "winhttp.dll")));
-        Assert.Equal(new byte[] { 42 }, File.ReadAllBytes(Path.Combine(game.Root, "MelonLoader/Il2CppAssemblies/fixture.dll")));
+        await Prepare(updates: true);
+        Assert.Equal(ModdingFeed.Player("other player"), File.ReadAllBytes(PathOf("SCPSL.exe")));
+        Assert.Equal("future loader", File.ReadAllText(PathOf(loader)));
+        Assert.Equal(2, patches);
+        await Prepare();
+        Assert.Equal(2, patches);
+        Assert.Equal(game.Originals[Metadata], File.ReadAllBytes(PathOf(Metadata)));
+        Assert.Equal(game.Originals[GameFileContract.BundleVersionPath], File.ReadAllBytes(PathOf(GameFileContract.BundleVersionPath)));
+        game.Write(winHttp, [62]);
+        backup.VerifyLaunch(_ => { });
+        Assert.False(File.Exists(PathOf(winHttp)));
+        Assert.True(backup.Restore(_ => false));
+        foreach (var (path, bytes) in game.Originals) Assert.Equal(bytes, File.ReadAllBytes(PathOf(path)));
+        Assert.Equal(new byte[] { 12 }, File.ReadAllBytes(PathOf(interop)));
+        Assert.Equal(new byte[] { 13 }, File.ReadAllBytes(PathOf(RuntimeInstallation.GeneratorConfig)));
+        Assert.Equal("user owned Plugins/plugin.dll", File.ReadAllText(PathOf("Plugins/plugin.dll")));
     }
 
-    private static byte[] MelonArchiveEntry(string archivePath, string name)
+    [Theory]
+    [InlineData("SCPSL.exe")]
+    [InlineData(Metadata)]
+    [InlineData(GameFileContract.BundleVersionPath)]
+    public async Task PreservedInputsAndPlayerAreRequiredEvenIfAnOuterReceiptMatchesTheChangedFiles(string wrong)
     {
-        using var archive = ZipFile.OpenRead(archivePath);
-        using var entry = archive.GetEntry(name)!.Open();
-        using var buffer = new MemoryStream();
-        entry.CopyTo(buffer);
-        return buffer.ToArray();
+        using var game = NewRecordGame();
+        var backup = new GameFileBackup(game.Root);
+        byte[] player = [33, 45];
+        var selected = StampedTools.WithPlayer(PersistentTools.Hash(player));
+        await Assert.ThrowsAsync<InvalidDataException>(() => backup.PatchAsync(true, selected, (receipt, _) =>
+        {
+            game.Write(wrong, [67]);
+            return ApplyPatch(game, receipt, selected: selected, player: wrong == "SCPSL.exe" ? [67] : player);
+        }));
+        Assert.Throws<InvalidDataException>(() => backup.RecoverInstallation());
+        Assert.True(backup.Restore(_ => true));
+        Assert.Equal(game.Originals[wrong], File.ReadAllBytes(Path.Combine(game.Root, wrong)));
     }
 
     [Fact]
@@ -290,10 +162,6 @@ public sealed class PersistentGameTests
         var backup = new GameFileBackup(game.Root);
         byte[] boot = Encoding.UTF8.GetBytes("\uFEFFenable-directstorage=True # keep\r\nother=1\r\n");
         game.Write(Boot, boot);
-        game.Write(".modlaunch/test-bootstrap.bin", [1, 4, 5]);
-        string bootstrap = Path.Combine(game.Root, ".modlaunch/test-bootstrap.bin");
-        string bootstrapHash = FileOps.Hash(bootstrap);
-
         await Assert.ThrowsAsync<IOException>(() => backup.PatchAsync(false, Tools, _ => throw new InvalidOperationException()));
         var patch = await backup.PatchAsync(true, Tools, path => ApplyPatch(game, path));
         Assert.Equal(39, patch.MetadataVersion);
@@ -303,16 +171,16 @@ public sealed class PersistentGameTests
         Assert.Equal(boot, File.ReadAllBytes(Path.Combine(game.Root, Boot)));
         Assert.Equal(patch, await backup.PatchAsync(true, Tools, _ => throw new InvalidOperationException("Unexpected repatch.")));
 
-        backup.CompleteInstallation(bootstrap, bootstrapHash);
+        backup.CompleteInstallation();
         Assert.Equal(6, Directory.GetFiles(Path.Combine(game.Root, ".modlaunch/backup"), "*", SearchOption.AllDirectories).Length);
-        Assert.Equal(bootstrapHash, FileOps.Hash(Path.Combine(game.Root, "winhttp.dll")));
+        Assert.False(File.Exists(Path.Combine(game.Root, "winhttp.dll")));
         Assert.False(File.Exists(Path.Combine(game.Root, "SL-AC.dll")));
         Assert.Equal(Encoding.UTF8.GetString(boot).Replace("=True", "=False"), Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(game.Root, Boot))));
-        File.SetLastWriteTimeUtc(Path.Combine(game.Root, "winhttp.dll"), new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
-        DateTime installed = File.GetLastWriteTimeUtc(Path.Combine(game.Root, "winhttp.dll"));
+        File.SetLastWriteTimeUtc(Path.Combine(game.Root, Boot), new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        DateTime installed = File.GetLastWriteTimeUtc(Path.Combine(game.Root, Boot));
         Assert.Equal(patch, await backup.PatchAsync(true, Tools, _ => throw new InvalidOperationException("Unexpected warm repatch.")));
-        backup.CompleteInstallation(bootstrap, bootstrapHash);
-        Assert.Equal(installed, File.GetLastWriteTimeUtc(Path.Combine(game.Root, "winhttp.dll")));
+        backup.CompleteInstallation();
+        Assert.Equal(installed, File.GetLastWriteTimeUtc(Path.Combine(game.Root, Boot)));
 
         Assert.True(backup.Restore(_ => throw new InvalidOperationException("Expected known modded hashes.")));
         Assert.False(File.Exists(Path.Combine(game.Root, "winhttp.dll")));
@@ -622,10 +490,13 @@ public sealed class PersistentGameTests
     private static Task ApplyStampedPatch(TestGame game, string receipt, PatchTools tools) =>
         ApplyPatch(game, receipt, selected: tools);
 
-    private static Task ApplyPatch(TestGame game, string receipt, string unityVersion = "6000.4.11f1", PatchTools? selected = null)
+    private static Task ApplyPatch(TestGame game, string receipt, string unityVersion = "6000.4.11f1", PatchTools? selected = null,
+        byte[]? player = null)
     {
-        foreach (var relative in GameFileBackup.PatchPaths.Where(path => path != Assembly))
-            game.Write(relative, Encoding.UTF8.GetBytes("patched " + relative));
+        if (player != null) game.Write("SCPSL.exe", player);
+        else
+            foreach (var relative in GameFileBackup.PatchPaths.Where(path => path != Assembly))
+                game.Write(relative, Encoding.UTF8.GetBytes("patched " + relative));
         if (selected != null)
         {
             var record = PatchRecordFixture.Record(FileOps.Hash(Path.Combine(game.Root, Assembly)), selected.ModPatchVersion, selected.PatchInfoSha256);
@@ -642,40 +513,5 @@ public sealed class PersistentGameTests
             Files = GameFileBackup.PatchPaths.Select(path => new PreparedFile(path, FileOps.Hash(Path.Combine(game.Root, path)))).ToList()
         });
         return Task.CompletedTask;
-    }
-
-    private static MemoryStream ZipEntry(string path, byte[] contents)
-    {
-        var buffer = new MemoryStream();
-        using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
-        using (var entry = zip.CreateEntry(path).Open()) entry.Write(contents);
-        return buffer;
-    }
-
-    private sealed class UpdateProbe : HttpMessageHandler
-    {
-        internal List<string> Requests { get; } = [];
-        internal int? Build { get; set; }
-        internal bool Malformed { get; set; }
-
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            string path = request.RequestUri!.AbsolutePath;
-            Requests.Add(path);
-            if (Build is { } build)
-            {
-                long runId = 45_900_000_000 + build;
-                if (path.EndsWith("/actions/workflows/5411546/runs", StringComparison.Ordinal))
-                    return Task.FromResult(MelonLoaderFixture.Json(new { workflow_runs = new[] { MelonLoaderFixture.Run(runId, build) } }));
-                if (path.Contains($"/actions/runs/{runId}/", StringComparison.Ordinal))
-                {
-                    byte[] payload = MelonLoaderFixture.Archive(build, Malformed ? "MelonLoader/net6/MelonLoader.dll" : null);
-                    return Task.FromResult(path.EndsWith("/artifacts", StringComparison.Ordinal)
-                        ? MelonLoaderFixture.Json(new { artifacts = new[] { MelonLoaderFixture.Artifact(payload) } })
-                        : new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) });
-                }
-            }
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
-        }
     }
 }

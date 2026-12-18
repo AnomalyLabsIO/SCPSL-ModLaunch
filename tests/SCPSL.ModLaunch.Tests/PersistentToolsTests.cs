@@ -69,7 +69,7 @@ public sealed class PersistentToolsTests
         Assert.Equal(installed.DefinitionRevision, refreshed.DefinitionRevision);
         Assert.NotEqual(installed.Fingerprint, refreshed.Fingerprint);
         Assert.Equal(refreshed, unchanged);
-        Assert.Equal(1, opens);
+        Assert.Equal(3, opens); // Read both manifests, extract the replacement only once.
         Assert.Equal("prior bundled engine", File.ReadAllText(Path.Combine(game.Root, ".modlaunch/tools/.ModPatch-previous", ModPatchBundle.Executable)));
         Assert.Empty(transport.Requests);
     }
@@ -77,7 +77,7 @@ public sealed class PersistentToolsTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task UnrelatedBundledAndRecordedOnlineEnginesDoNotInspectTheEmbeddedArchive(bool fromRelease)
+    public async Task OnlineEnginesSkipBundleInspectionAndUnrelatedExportsAreNotReplaced(bool fromRelease)
     {
         using var game = new TestGame();
         using var transport = new Transport(_ => throw new InvalidOperationException("Unexpected network request."));
@@ -93,7 +93,8 @@ public sealed class PersistentToolsTests
             FileOps.WriteJson(originPath, origin);
         }
         var resolver = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), new HttpClient(transport, disposeHandler: false),
-            _ => throw new InvalidOperationException("Unexpected archive extraction."), _ => { }, _ => ProductVersion);
+            _ => fromRelease ? throw new InvalidOperationException("Unexpected archive extraction.") :
+                new MemoryStream(EnginePackage(New, "unrelated", Definition("unrelated"))), _ => { }, _ => ProductVersion);
 
         Assert.Equal(installed, await resolver.ResolvePatchAsync(false, _ => throw new InvalidOperationException(), default));
         Assert.False(Directory.Exists(Path.Combine(game.Root, ".modlaunch/tools/.ModPatch-previous")));

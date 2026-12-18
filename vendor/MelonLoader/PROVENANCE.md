@@ -1,6 +1,6 @@
 # MelonLoader provenance
 
-ModLaunch fetches the Windows x64 release artifact from the MelonLoader alpha CI feed and verifies the SHA-256 recorded by GitHub Actions. The cached archive retains the upstream component licenses and notices. [Upstream build workflow](https://github.com/LavaGang/MelonLoader/actions/workflows/build.yml)
+The files here are historical fixtures for the retired loader. Current packages use the [SCPSL.Modding distribution](../SCPSL.Modding/PROVENANCE.md).
 
 `MelonLoader-0.7.4.2677.x64.zip` is the historical `MelonLoader.Windows.x64.CI.Release-2677.zip` from the public alpha build. Its managed informational version identifies commit `0edd97318294298d4540a559634129cc1af2e810`. Bootstrap extracts its pinned compile references independently from its own copy of this archive. [Source revision](https://github.com/LavaGang/MelonLoader/commit/0edd97318294298d4540a559634129cc1af2e810) · [Bootstrap source](https://github.com/AnomalyLabsIO/SCPSL-Bootstrap)
 

@@ -23,6 +23,7 @@ internal sealed record GameAssemblyPatchRecord(string BaseDllSha256, string ModP
         {
             byte[]? payload = ModPatchResourceReader.ReadPayload(file);
             if (payload == null) return null;
+            if (payload.Length > 1024 * 1024) throw new InvalidDataException("The player cannot read a ModPatch record larger than 1 MiB.");
             using var document = JsonDocument.Parse(payload);
             return Parse(document.RootElement, file);
         }

@@ -7,7 +7,7 @@ namespace SCPSL.ModLaunch.Tests;
 
 public sealed class RuntimeInstallationTests
 {
-    private const string BootstrapPlugin = "Plugins/SCPSL.ML.Bootstrap.dll";
+    private const string Bootstrap = RuntimeInstallation.Bootstrap;
 
     [Fact]
     public void RepairPreservesMutableConfigurationGeneratedExtrasAndUserFiles()
@@ -63,27 +63,55 @@ public sealed class RuntimeInstallationTests
     }
 
     [Fact]
-    public void AlphaPreflightAllowsOnlyTheProvidedOwnedRootProxy()
+    public void DistributionPreflightRequiresACleanRoot()
     {
         using var game = new TestGame();
         game.Write("winhttp.dll", [42]);
-        RuntimeInstallation.Preflight(game.Root, new HashSet<string> { "winhttp.dll" });
+        Assert.Throws<InvalidDataException>(() => RuntimeInstallation.PreflightDistribution(game.Root, _ => { }));
+        new GameFileBackup(game.Root).RecoverInstallation();
+        RuntimeInstallation.PreflightDistribution(game.Root, _ => { });
         game.Write("version.dll", [43]);
-        Assert.Throws<InvalidDataException>(() => RuntimeInstallation.Preflight(game.Root, new HashSet<string> { "winhttp.dll" }));
+        Assert.Throws<InvalidDataException>(() => RuntimeInstallation.PreflightDistribution(game.Root, _ => { }));
+    }
+
+    [Theory]
+    [InlineData(RuntimeInstallation.BootstrapPluginPath)]
+    [InlineData("SCPSL.Modding.Core.dll")]
+    [InlineData("SCPSL.Modding.Patch.dll")]
+    [InlineData(".modding/core/SCPSL.Modding.Core.dll")]
+    [InlineData(".modding/patch/SCPSL.Modding.Patch.dll")]
+    public void RetireOnlyVerifiedLegacyComponents(string relative)
+    {
+        using var game = new TestGame();
+        string path = Path.Combine(game.Root, relative);
+        game.Write(relative, [35]);
+        FileOps.WriteJson(Path.Combine(game.Root, ".modlaunch/runtime-owner.json"), new RuntimeOwnership
+        {
+            SchemaVersion = 3, OwnedPaths = [relative], Files = [new PreparedFile(relative, FileOps.Hash(path))]
+        });
+        game.Write(relative, [74]);
+        if (relative == RuntimeInstallation.BootstrapPluginPath)
+            Assert.Throws<IOException>(() => RuntimeInstallation.PreflightDistribution(game.Root, _ => { }));
+        else RuntimeInstallation.PreflightDistribution(game.Root, _ => { });
+        Assert.Equal(new byte[] { 74 }, File.ReadAllBytes(path));
+        game.Write(relative, [35]);
+        RuntimeInstallation.PreflightDistribution(game.Root, _ => { });
+        Assert.False(File.Exists(path));
+        Assert.Equal(new byte[] { 35 }, File.ReadAllBytes(Preserved(game, relative, [35])));
     }
 
     [Fact]
-    public void AlphaPreflightRefusesADirectoryAtTheProxyPath()
+    public void DistributionPreflightRefusesADirectoryAtTheProxyPath()
     {
         using var game = new TestGame();
         string directory = Path.Combine(game.Root, "winhttp.dll");
         Directory.CreateDirectory(directory);
-        Assert.Throws<InvalidDataException>(() => RuntimeInstallation.Preflight(game.Root, new HashSet<string> { "winhttp.dll" }));
+        Assert.Throws<InvalidDataException>(() => RuntimeInstallation.PreflightDistribution(game.Root, _ => { }));
         Assert.True(Directory.Exists(directory));
     }
 
     [Fact]
-    public void AlphaUpgradeRetiresLegacyOutputsAndInvalidatesGeneratorCache()
+    public void DistributionUpgradePreservesTheLoaderManagedGeneratorCache()
     {
         using var game = new TestGame();
         const string legacyOutput = "MelonLoader/Il2CppAssemblies/legacy.dll";
@@ -94,28 +122,28 @@ public sealed class RuntimeInstallationTests
         RuntimeInstallation.InstallFromStage(game.Root, game.Stage, previous, "legacy");
         game.Write(RuntimeInstallation.GeneratorConfig, System.Text.Encoding.UTF8.GetBytes(
             "[Il2CppAssemblyGenerator]\nGameAssemblyHash='legacy'\nUnityVersion='6000.4.11'\nOldFiles=['legacy.dll']\nUserSetting=42\n[other]\nkeep=true\n"));
-        var files = AlphaStage(game);
+        var files = DistributionStage(game);
 
-        RuntimeInstallation.Preflight(game.Root, new HashSet<string>());
-        RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "alpha");
+        RuntimeInstallation.PreflightDistribution(game.Root, _ => { });
+        RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "modding");
 
-        Assert.False(File.Exists(Path.Combine(game.Root, legacyOutput)));
-        Assert.False(File.Exists(Path.Combine(game.Root, legacyUnity)));
+        Assert.True(File.Exists(Path.Combine(game.Root, legacyOutput)));
+        Assert.True(File.Exists(Path.Combine(game.Root, legacyUnity)));
         var cfg = TomlParser.ParseFile(Path.Combine(game.Root, RuntimeInstallation.GeneratorConfig));
         var generator = cfg.GetSubTable("Il2CppAssemblyGenerator");
-        Assert.Empty(generator.GetString("GameAssemblyHash"));
-        Assert.Empty(generator.GetString("UnityVersion"));
-        Assert.Empty(generator.GetArray("OldFiles").ArrayValues);
+        Assert.Equal("legacy", generator.GetString("GameAssemblyHash"));
+        Assert.Equal("6000.4.11", generator.GetString("UnityVersion"));
+        Assert.Single(generator.GetArray("OldFiles").ArrayValues);
         Assert.Equal(42, generator.GetInteger("UserSetting"));
         Assert.True(cfg.GetSubTable("other").GetBoolean("keep"));
-        Assert.True(RuntimeInstallation.HasAlphaOwnership(game.Root));
-        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "alpha"));
+        Assert.True(RuntimeInstallation.ReadOwnership(game.Root).SchemaVersion == 4);
+        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "modding"));
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void AlphaAdoptionPreservesAndRetiresChangedOrUnownedLegacyOutputs(bool previouslyOwned)
+    public void DistributionAdoptionLeavesChangedOrUnownedLegacyOutputsInPlace(bool previouslyOwned)
     {
         using var game = new TestGame();
         const string output = "MelonLoader/Il2CppAssemblies/existing.dll";
@@ -125,21 +153,20 @@ public sealed class RuntimeInstallationTests
         game.Write(output, [42]);
         string marker = Path.Combine(game.Root, ".modlaunch", "runtime-owner.json");
         byte[] originalMarker = File.ReadAllBytes(marker);
-        var files = AlphaStage(game);
+        var files = DistributionStage(game);
 
-        RuntimeInstallation.Preflight(game.Root, new HashSet<string>());
+        RuntimeInstallation.PreflightDistribution(game.Root, _ => { });
         Assert.Equal(new byte[] { 42 }, File.ReadAllBytes(Path.Combine(game.Root, output)));
         Assert.Equal(originalMarker, File.ReadAllBytes(marker));
 
-        RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "alpha");
+        RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "modding");
 
-        Assert.False(File.Exists(Path.Combine(game.Root, output)));
-        Assert.Equal(new byte[] { 42 }, File.ReadAllBytes(Preserved(game, output, [42])));
-        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "alpha"));
+        Assert.Equal(new byte[] { 42 }, File.ReadAllBytes(Path.Combine(game.Root, output)));
+        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "modding"));
     }
 
     [Fact]
-    public void AlphaUpgradeNeverFollowsLegacyOldFilesPaths()
+    public void DistributionUpgradeNeverFollowsLegacyOldFilesPaths()
     {
         using var game = new TestGame();
         const string output = "MelonLoader/Il2CppAssemblies/valid.dll";
@@ -151,46 +178,40 @@ public sealed class RuntimeInstallationTests
         game.Write(unrelated, [71]);
         string cfg = Path.Combine(game.Root, RuntimeInstallation.GeneratorConfig);
         byte[] before = File.ReadAllBytes(cfg);
-        var files = AlphaStage(game);
+        var files = DistributionStage(game);
 
-        RuntimeInstallation.Preflight(game.Root, new HashSet<string>());
+        RuntimeInstallation.PreflightDistribution(game.Root, _ => { });
         Assert.Equal(before, File.ReadAllBytes(cfg));
         Assert.Equal("Valid interop assembly", File.ReadAllText(Path.Combine(game.Root, output)));
 
-        RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "alpha");
+        RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "modding");
 
-        Assert.Equal(before, File.ReadAllBytes(Preserved(game, RuntimeInstallation.GeneratorConfig, before)));
+        Assert.Equal(before, File.ReadAllBytes(cfg));
         Assert.Equal(new byte[] { 71 }, File.ReadAllBytes(Path.Combine(game.Root, unrelated)));
-        Assert.Empty(TomlParser.ParseFile(cfg).GetSubTable("Il2CppAssemblyGenerator").GetArray("OldFiles").ArrayValues);
-        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "alpha"));
+        Assert.Equal("Valid interop assembly", File.ReadAllText(Path.Combine(game.Root, output)));
+        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "modding"));
     }
 
     [Fact]
-    public void AlphaUpgradePreservesGeneratorConfigurationEditedDuringInstallation()
+    public void DistributionUpgradePreservesGeneratorConfigurationEditedDuringInstallation()
     {
         using var game = new TestGame();
         RuntimeInstallation.InstallFromStage(game.Root, game.Stage, Stage(game), "legacy");
         string config = Path.Combine(game.Root, RuntimeInstallation.GeneratorConfig);
         const string edited = "[Il2CppAssemblyGenerator]\nGameAssemblyHash='legacy'\nUserSetting=42\n";
-        var files = AlphaStage(game);
+        var files = DistributionStage(game);
 
-        Assert.Throws<IOException>(() => RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "alpha",
-            _ => File.WriteAllText(config, edited)));
+        RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "modding",
+            _ => File.WriteAllText(config, edited));
         Assert.Equal(edited, File.ReadAllText(config));
-        Assert.False(RuntimeInstallation.HasAlphaOwnership(game.Root));
-
-        RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "alpha");
-        var generator = TomlParser.ParseFile(config).GetSubTable("Il2CppAssemblyGenerator");
-        Assert.Empty(generator.GetString("GameAssemblyHash"));
-        Assert.Equal(42, generator.GetInteger("UserSetting"));
-        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "alpha"));
+        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "modding"));
     }
 
     [Fact]
-    public void AlphaRepairsStockFilesWithoutClaimingOrChangingGeneratorData()
+    public void DistributionRepairsStockFilesWithoutClaimingOrChangingGeneratorData()
     {
         using var game = new TestGame();
-        var files = AlphaStage(game);
+        var files = DistributionStage(game);
         RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "initial");
         const string assembly = "MelonLoader/Il2CppAssemblies/runtime-output.dll";
         const string package = "MelonLoader/Dependencies/Il2CppAssemblyGenerator/Cpp2IL/Cpp2IL.exe";
@@ -203,7 +224,7 @@ public sealed class RuntimeInstallationTests
         game.Write(MelonGeneratorStartup.RelativePath, [33]);
         Assert.False(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "initial"));
 
-        RuntimeInstallation.Preflight(game.Root, new HashSet<string>());
+        RuntimeInstallation.PreflightDistribution(game.Root, _ => { });
         RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "repaired");
 
         Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "repaired"));
@@ -217,17 +238,17 @@ public sealed class RuntimeInstallationTests
     }
 
     [Fact]
-    public void AlphaAdoptsAnExistingLoaderAndBootstrapAndPreservesForeignBytesOnRepair()
+    public void DistributionAdoptsAnExistingLoaderAndBootstrapAndPreservesForeignBytesOnRepair()
     {
         using var game = new TestGame();
-        var files = AlphaStage(game);
-        string installed = Path.Combine(game.Root, BootstrapPlugin);
+        var files = DistributionStage(game);
+        string installed = Path.Combine(game.Root, Bootstrap);
         byte[] existingPlugin = [42];
         const string loader = "MelonLoader/net6/MelonLoader.dll";
         const string untouchedRuntime = "MelonLoader/net6/third-party-addon.dll";
         const string byteIdentical = "MelonLoader/net6/MelonLoader.runtimeconfig.json";
         byte[] existingLoader = [72];
-        game.Write(BootstrapPlugin, existingPlugin);
+        game.Write(Bootstrap, existingPlugin);
         game.Write(loader, existingLoader);
         game.Write(untouchedRuntime, [56]);
         game.Write(byteIdentical, "{}"u8.ToArray());
@@ -235,25 +256,25 @@ public sealed class RuntimeInstallationTests
         File.SetLastWriteTimeUtc(matchingPath, new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc));
         DateTime originalWriteTime = File.GetLastWriteTimeUtc(matchingPath);
 
-        RuntimeInstallation.Preflight(game.Root, new HashSet<string>());
+        RuntimeInstallation.PreflightDistribution(game.Root, _ => { });
         Assert.Equal(existingPlugin, File.ReadAllBytes(installed));
-        Assert.False(RuntimeInstallation.HasAlphaOwnership(game.Root));
+        Assert.False(RuntimeInstallation.ReadOwnership(game.Root).SchemaVersion == 4);
 
-        RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "alpha");
-        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "alpha"));
-        Assert.Equal(existingPlugin, File.ReadAllBytes(Preserved(game, BootstrapPlugin, existingPlugin)));
+        RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "modding");
+        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "modding"));
+        Assert.Equal(existingPlugin, File.ReadAllBytes(Preserved(game, Bootstrap, existingPlugin)));
         Assert.Equal(existingLoader, File.ReadAllBytes(Preserved(game, loader, existingLoader)));
-        Assert.Equal("alpha loader", File.ReadAllText(Path.Combine(game.Root, loader)));
+        Assert.Equal("new loader", File.ReadAllText(Path.Combine(game.Root, loader)));
         Assert.Equal(originalWriteTime, File.GetLastWriteTimeUtc(matchingPath));
         Assert.False(File.Exists(Preserved(game, byteIdentical, "{}"u8.ToArray())));
         byte[] modifiedPlugin = [18, 88];
-        game.Write(BootstrapPlugin, modifiedPlugin);
-        Assert.False(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "alpha"));
+        game.Write(Bootstrap, modifiedPlugin);
+        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "modding"));
 
-        RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "alpha");
-        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "alpha"));
-        Assert.Equal("alpha bootstrap plugin", File.ReadAllText(installed));
-        Assert.Equal(modifiedPlugin, File.ReadAllBytes(Preserved(game, BootstrapPlugin, modifiedPlugin)));
+        RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "modding");
+        Assert.True(RuntimeInstallation.ValidatePersistentRuntime(game.Root, "modding"));
+        Assert.Equal("new bootstrap", File.ReadAllText(installed));
+        Assert.Equal(modifiedPlugin, File.ReadAllBytes(Preserved(game, Bootstrap, modifiedPlugin)));
         Assert.Equal(new byte[] { 56 }, File.ReadAllBytes(Path.Combine(game.Root, untouchedRuntime)));
         Assert.Equal("user owned Plugins/plugin.dll", File.ReadAllText(Path.Combine(game.Root, "Plugins/plugin.dll")));
     }
@@ -264,10 +285,10 @@ public sealed class RuntimeInstallationTests
         using var game = new TestGame();
         const string loader = "MelonLoader/net6/MelonLoader.dll";
         game.Write(loader, [42]);
-        var files = AlphaStage(game);
-        File.WriteAllBytes(Path.Combine(game.Stage, BootstrapPlugin), [99]);
+        var files = DistributionStage(game);
+        File.WriteAllBytes(Path.Combine(game.Stage, Bootstrap), [99]);
 
-        Assert.Throws<InvalidDataException>(() => RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "alpha"));
+        Assert.Throws<InvalidDataException>(() => RuntimeInstallation.InstallPersistentRuntime(game.Root, game.Stage, files, "modding"));
 
         Assert.Equal(new byte[] { 42 }, File.ReadAllBytes(Path.Combine(game.Root, loader)));
         Assert.False(Directory.Exists(Path.Combine(game.Root, ".modlaunch/runtime-history")));
@@ -421,18 +442,14 @@ public sealed class RuntimeInstallationTests
         StageFile(game, RuntimeInstallation.GeneratorConfig, $"[Il2CppAssemblyGenerator]\nGameAssemblyHash='{identity}'\nOldFiles=[]\n")
     ];
 
-    private static List<PreparedFile> AlphaStage(TestGame game) =>
-    [
-        StageFile(game, "MelonLoader/net6/MelonLoader.dll", "alpha loader"),
-        StageFile(game, "MelonLoader/net6/MelonLoader.NativeHost.dll", "alpha native host"),
-        StageFile(game, "MelonLoader/net6/Il2CppInterop.Runtime.dll", "alpha interop"),
-        StageFile(game, "MelonLoader/net6/Il2CppInterop.Generator.dll", "alpha interop generator"),
-        StageFile(game, "MelonLoader/net6/AssetsTools.NET.dll", "alpha asset tools"),
-        StageFile(game, "MelonLoader/net6/MelonLoader.runtimeconfig.json", "{}"),
-        StageFile(game, "MelonLoader/net6/MelonLoader.deps.json", "{}"),
-        StageFile(game, MelonGeneratorStartup.RelativePath, "alpha assembly generator"),
-        StageFile(game, BootstrapPlugin, "alpha bootstrap plugin")
-    ];
+    private static List<PreparedFile> DistributionStage(TestGame game) =>
+        RuntimeInstallation.RequiredDistributionPaths.Select(path => StageFile(game, path, path switch
+        {
+            "MelonLoader/net6/MelonLoader.dll" => "new loader",
+            "MelonLoader/net6/MelonLoader.runtimeconfig.json" => "{}",
+            Bootstrap => "new bootstrap",
+            _ => "runtime"
+        })).ToList();
 
     private static PreparedFile StageFile(TestGame game, string relative, string content)
     {

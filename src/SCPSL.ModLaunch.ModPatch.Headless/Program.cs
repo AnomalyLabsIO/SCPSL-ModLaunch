@@ -31,7 +31,8 @@ internal static class Program
             result.BundleVersion = game.BundleVersion;
             Console.WriteLine($"Prepared SCP:SL {gameVersion}, Unity {game.UnityVersion} with the ModPatch pattern engine.");
             string bundlePath = Path.Combine(staging, GameFileContract.BundleVersionPath);
-            Console.WriteLine($"ModPatch Unity bundle version: {game.BundleVersion.Before} -> {game.BundleVersion.After} ({game.BundleVersion.Status}).");
+            if (game.BundleVersion is { } bundle)
+                Console.WriteLine($"ModPatch Unity bundle version: {bundle.Before} -> {bundle.After} ({bundle.Status}).");
 
             if (!ToolDownloads.Hash(metadataPath).Equals(originalMetadataHash, StringComparison.Ordinal))
                 throw new InvalidDataException("Runtime metadata changed unexpectedly; staging is invalid.");
@@ -65,12 +66,16 @@ internal static class Program
     {
         try
         {
-            string[] keys = ["--game-dir", "--tool-dir", "--patch-revision", "--cache-dir", "--result", "--modpatch-version",
+            string[] keys = ["--game-dir", "--tool-dir", "--patch-revision", "--clean-launcher", "--clean-launcher-sha256", "--result", "--modpatch-version",
                 "--patch-info-sha256", "--original-metadata"];
             var options = ParseOptions(args, keys);
             string root = Path.GetFullPath(Required(options, "--game-dir"));
-            ToolDownloads.CacheDirectory = Path.GetFullPath(Required(options, "--cache-dir"));
-            ToolDownloads.PreserveLegacyCache = true;
+            string player = Path.GetFullPath(Required(options, "--clean-launcher"));
+            string playerRelative = Path.GetRelativePath(root, player).Replace('\\', '/');
+            if (!playerRelative.StartsWith(".modlaunch/temporary/", StringComparison.OrdinalIgnoreCase) ||
+                !playerRelative.EndsWith("/SCPSL.exe", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("The player must be staged inside the ModLaunch workspace.");
+            RequireRegularFile(root, playerRelative);
             using var worker = File.Open(FileOps.SafePath(root, ".modlaunch/patch-worker.lock"),
                 FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             foreach (string relative in GameFileBackup.PatchPaths.Append("UnityPlayer.dll"))
@@ -83,7 +88,7 @@ internal static class Program
                 throw new InvalidDataException("The original metadata must be inside the ModLaunch backup workspace.");
             RequireRegularFile(root, originalRelative);
             var live = new ForkPatchEngine.LivePatch(tools, receipt, Required(options, "--modpatch-version"),
-                Required(options, "--patch-info-sha256"), originalMetadata);
+                Required(options, "--patch-info-sha256"), originalMetadata, player, Required(options, "--clean-launcher-sha256"));
             var game = await ForkPatchEngine.PrepareAsync(root, FileOps.SafePath(tools, ModPatchBundle.Manifest),
                 Required(options, "--patch-revision"), live);
             FileOps.WriteJson(receipt, new PatchResult

@@ -6,7 +6,7 @@ using Tomlet.Models;
 namespace SCPSL.ModLaunch.Core;
 
 public sealed record LaunchArguments(string[] GameArguments, bool ManualBackup = false,
-    bool Patch = false, bool ManualRestore = false, bool? CheckForUpdates = null);
+    bool Patch = false, bool ManualRestore = false, bool? CheckForUpdates = null, bool? EnableFastResources = null);
 
 public enum LauncherMode { Gui, Cli }
 
@@ -45,7 +45,7 @@ public static class GameArguments
         var forwarded = new List<string>();
         bool launcherModeOptions = true;
         bool backup = false, patch = false, restore = false;
-        bool? checkForUpdates = null;
+        bool? checkForUpdates = null, fastResources = null;
         foreach (string arg in args)
         {
             if (arg == "--") launcherModeOptions = false;
@@ -60,6 +60,12 @@ public static class GameArguments
                 case "--modlaunch-backup": backup = true; break;
                 case "--modlaunch-patch": patch = true; break;
                 case "--modlaunch-restore": restore = true; break;
+                case "--modlaunch-fast-resources" or "--modlaunch-no-fast-resources":
+                    bool apply = arg == "--modlaunch-fast-resources";
+                    if (fastResources.HasValue && fastResources != apply)
+                        throw new ArgumentException("Conflicting FastResources options.");
+                    fastResources = apply;
+                    break;
                 case "--modlaunch-check-updates" or "--modlaunch-no-check-updates":
                     bool enabled = arg == "--modlaunch-check-updates";
                     if (checkForUpdates.HasValue && checkForUpdates != enabled)
@@ -76,28 +82,19 @@ public static class GameArguments
             throw new ArgumentException("--modlaunch-restore is a standalone action.");
         if ((backup || patch) && forwarded.Count != 0)
             throw new ArgumentException("Backup and Patch do not accept game arguments.");
-        return new LaunchArguments(forwarded.ToArray(), backup, patch, restore, checkForUpdates);
+        if ((backup || patch || restore) && fastResources.HasValue)
+            throw new ArgumentException("FastResources options apply to Launch only.");
+        return new LaunchArguments(forwarded.ToArray(), backup, patch, restore, checkForUpdates, fastResources);
     }
 
-    public static ProcessStartInfo StartInfo(string gameDirectory, string dotnetRoot, IEnumerable<string> args)
+    public static ProcessStartInfo StartInfo(string gameDirectory, string dotnetRoot, IEnumerable<string> args, bool preloadWind = false)
     {
         var psi = new ProcessStartInfo(FileOps.SafePath(gameDirectory, "SCPSL.exe")) { WorkingDirectory = gameDirectory, UseShellExecute = false };
         foreach (string argument in args) psi.ArgumentList.Add(argument);
         psi.Environment["DOTNET_ROOT_X64"] = dotnetRoot;
         psi.Environment["DOTNET_ROOT"] = dotnetRoot;
-        psi.Environment.TryGetValue("WINEDLLOVERRIDES", out string? existingOverrides);
-        string[] overrides = (existingOverrides ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries);
-        // Split grouped override names so replacing winhttp preserves the remaining names.
-        var preserved = new List<string>();
-        foreach (string rule in overrides)
-        {
-            string[] parts = rule.Split('=', 2);
-            if (parts.Length != 2) { preserved.Add(rule); continue; }
-            string[] names = parts[0].Split(',').Where(n => !n.Trim().TrimStart('*').Equals("winhttp", StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (names.Length != 0) preserved.Add(string.Join(',', names) + "=" + parts[1]);
-        }
-        preserved.Add("winhttp=n,b");
-        psi.Environment["WINEDLLOVERRIDES"] = string.Join(';', preserved);
+        if (preloadWind) psi.Environment["SCPSL_PRELOAD_WIND"] = "1";
+        else psi.Environment.Remove("SCPSL_PRELOAD_WIND");
         return psi;
     }
 }
@@ -160,7 +157,7 @@ public static class GameProcessGuard
     public static void EnsureStopped(string gameDirectory)
     {
         string target = Path.GetFullPath(Path.Combine(gameDirectory, "SCPSL.exe"));
-        foreach (var process in new[] { "SCPSL", "SCPSL-ModLaunch.ModPatch.Headless", "SCPSL ModPatch", "SCPSL.ModPatch.Cli", "Cpp2IL" }.SelectMany(Process.GetProcessesByName))
+        foreach (var process in new[] { "SCPSL", "SCPSL.FastResources", "SCPSL-ModLaunch.ModPatch.Headless", "SCPSL ModPatch", "SCPSL.ModPatch.Cli", "Cpp2IL" }.SelectMany(Process.GetProcessesByName))
         {
             using (process)
             {

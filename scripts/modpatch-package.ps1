@@ -31,13 +31,12 @@ function Get-ModPatchPackage {
             $identity.sourceRevision -notmatch '^[0-9a-fA-F]{40}$' -or
             $identity.sourceSha256 -notmatch '^[0-9a-fA-F]{64}$' -or
             $identity.targetFramework -cne 'net6.0-windows' -or $identity.runtimeIdentifier -cne 'win-x64' -or
-            $identity.runtimeFrameworkVersion -cne '6.0.36' -or
+            $identity.runtimeFrameworkVersion -notmatch '^6\.0\.\d+$' -or
             $identity.singleFile -isnot [bool] -or -not $identity.singleFile -or
             $identity.selfContained -isnot [bool] -or $identity.selfContained -or
             $identity.entryPoint -cne 'SCPSL ModPatch.exe' -or 'CLI' -cnotin $identity.modes -or
-            'bundle-version-correction' -cnotin $identity.capabilities -or
             'gameassembly-patch-record-v1' -cnotin $identity.capabilities) {
-            throw 'Expected the Windows x64 .NET 6 ModPatch bundle with bundle-version correction and PE patch-record support.'
+            throw 'Expected the Windows x64 .NET 6 ModPatch bundle with PE patch-record support.'
         }
         $sourceName = 'SCPSL.ModPatch.sources.' + $identity.sourceSha256.Substring(0, 12).ToLowerInvariant() + '.zip'
         if ($identity.sourceArchive -cne $sourceName) { throw 'ModPatch source archive name does not match its identity.' }

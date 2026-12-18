@@ -18,7 +18,7 @@ internal static class PatchRecordFixture
             patches = new[] { new { method = "Fixture$$Run", writes = new[] { new { patchMethodIndex = 0 } } } }
         })!.AsObject();
 
-    internal static byte[] Create(string? json)
+    internal static byte[] Create(string? json, bool player = false)
     {
         var metadata = new MetadataBuilder();
         metadata.AddModule(0, metadata.GetOrAddString("GameAssembly.dll"), metadata.GetOrAddGuid(new Guid(1, 0, 0, new byte[8])),
@@ -26,7 +26,8 @@ internal static class PatchRecordFixture
         metadata.AddAssembly(metadata.GetOrAddString("Fixture"), new Version(1, 0), default, default, 0, AssemblyHashAlgorithm.None);
         var image = new BlobBuilder();
         new ManagedPEBuilder(new PEHeaderBuilder(machine: Machine.Amd64,
-            imageCharacteristics: Characteristics.ExecutableImage | Characteristics.Dll),
+            subsystem: player ? Subsystem.WindowsGui : Subsystem.WindowsCui,
+            imageCharacteristics: player ? Characteristics.ExecutableImage : Characteristics.ExecutableImage | Characteristics.Dll),
             new MetadataRootBuilder(metadata), new BlobBuilder(),
             nativeResources: json == null ? null : new Resource(Encoding.UTF8.GetBytes(json)), flags: CorFlags.ILOnly).Serialize(image);
         return image.ToArray();

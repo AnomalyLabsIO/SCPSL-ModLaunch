@@ -33,7 +33,9 @@ public sealed class ConfigurationTests
         Assert.Equal(game.Root, info.WorkingDirectory);
         Assert.False(info.UseShellExecute);
         Assert.Equal(game.Stage, info.Environment["DOTNET_ROOT"]);
-        Assert.Contains("winhttp=n,b", info.Environment["WINEDLLOVERRIDES"]);
+        Assert.Equal(inheritedOverrides, info.Environment.TryGetValue("WINEDLLOVERRIDES", out var wine) ? wine : null);
+        Assert.False(info.Environment.ContainsKey("SCPSL_PRELOAD_WIND"));
+        Assert.Equal("1", GameArguments.StartInfo(game.Root, game.Stage, arguments, true).Environment["SCPSL_PRELOAD_WIND"]);
         Assert.Equal(inheritedRoot, Environment.GetEnvironmentVariable("DOTNET_ROOT"));
         Assert.Equal(inheritedOverrides, Environment.GetEnvironmentVariable("WINEDLLOVERRIDES"));
     }

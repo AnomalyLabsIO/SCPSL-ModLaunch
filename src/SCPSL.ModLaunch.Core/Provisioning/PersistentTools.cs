@@ -1,22 +1,27 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
 namespace SCPSL.ModLaunch.Core.Provisioning;
 
-public sealed record PatchTools(string Directory, string DefinitionRevision, string Fingerprint, string ModPatchVersion, string PatchInfoSha256);
+public sealed record PatchTools(string Directory, string DefinitionRevision, string Fingerprint, string ModPatchVersion, string PatchInfoSha256,
+    string? PlayerSha256 = null)
+{
+    internal PatchTools WithPlayer(string sha256) => this with
+    {
+        PlayerSha256 = sha256,
+        Fingerprint = PersistentTools.Hash(Encoding.UTF8.GetBytes(
+            $"modding-player\n{Fingerprint}\n{sha256}\nmetadata=preserve\nbundle-version=preserve"))
+    };
+}
 
 /// <summary>Selects a verified patch engine and manages independent definition updates.</summary>
 public sealed class PersistentTools
 {
-    internal MelonLoaderSource MelonLoader { get; }
+    internal ModdingSource Modding { get; }
     private const string EngineArchive = "SCPSL.ModPatch.dotnet6.0.zip";
-    private static readonly string[] SupersededBundledSourceHashes =
-    [
-        "EF82117A8FE1676E0FBB243A8096409F67253E0A617EE9E0EB58A1FF1A98EA1D",
-        "81747790F553087E07071EDC4345734805E96DD0A07C679486C9ACF7F0CCF53B"
-    ];
     private const string Bundle = "bundle.json";
     private const string OriginFile = ".modlaunch-origin.json";
     private const string Api = "https://api.github.com/repos/" + ModPatchBundle.Repository;
@@ -39,7 +44,7 @@ public sealed class PersistentTools
         this.log = log;
         this.readProductVersion = readProductVersion;
         artifacts = new ArtifactCache(http, log);
-        MelonLoader = new MelonLoaderSource(cache, http, log);
+        Modding = new ModdingSource(cache, artifacts, embedded, log);
     }
 
     public async Task<PatchTools> ResolvePatchAsync(bool checkUpdates, Func<string, bool> confirm, CancellationToken ct)
@@ -85,8 +90,8 @@ public sealed class PersistentTools
                 bool onlineEngine = next != null;
 
                 if (incoming == null && !replaceEngine && !missingEngine && origin.EngineTag == null &&
-                    SupersededBundledSourceHashes.Any(hash => FileOps.HashEquals(bundle.SourceSha256, hash)) &&
-                    FileOps.HashEquals(origin.EngineSourceHash, bundle.SourceSha256))
+                    installed == target && FileOps.HashEquals(origin.EngineSourceHash, bundle.SourceSha256) &&
+                    HasDifferentBundledExport(bundle))
                 {
                     // The corrected bundled export shares the previous export's version and Git revision.
                     string fallback = Packaged();
@@ -158,7 +163,7 @@ public sealed class PersistentTools
                         {
                             string cached = FileOps.SafePath(cache, $"downloads/patchinfo-{origin.DefinitionHash}.json");
                             string? recovered = ArtifactCache.Matches(cached, origin.DefinitionHash) ? cached : null;
-                            if (recovered == null && (next == null || checkUpdates))
+                            if (recovered == null && checkUpdates)
                                 recovered = await TryCheckAsync(() => artifacts.DownloadAsync(DefinitionUrl(origin.DefinitionRevision),
                                     cached, origin.DefinitionHash, false, ct, maximumBytes: 8L * 1024 * 1024), ct);
                             if (recovered != null)
@@ -183,15 +188,7 @@ public sealed class PersistentTools
 
                 var (version, engineHash) = VerifiedEngine(target, bundle);
                 string definitionHash = FileOps.Hash(definitionPath);
-                var identities = new List<string> { "preserve-typetree-layout-v1", engineHash, definitionHash };
-                foreach (string name in new[] { "clean_launchers", "unity_schemas" })
-                {
-                    string directory = FileOps.SafePath(target, name);
-                    if (!Directory.Exists(directory)) continue;
-                    foreach (var file in Inventory(directory).OrderBy(file => file.RelativePath, StringComparer.Ordinal))
-                        identities.Add((name == "clean_launchers" ? "" : name + "/") + file.RelativePath + ":" + file.Sha256);
-                }
-                return new PatchTools(target, origin.DefinitionRevision, Hash(Encoding.UTF8.GetBytes(string.Join("\n", identities))),
+                return new PatchTools(target, origin.DefinitionRevision, Hash(Encoding.UTF8.GetBytes($"{engineHash}\n{definitionHash}")),
                     version, definitionHash);
             }
             finally { if (incoming != null && incoming != packaged) Directory.Delete(incoming, recursive: true); }
@@ -403,6 +400,18 @@ public sealed class PersistentTools
         $"https://github.com/{ModPatchBundle.Repository}/releases/download/{Uri.EscapeDataString(tag)}/{EngineArchive}";
     private static string DefinitionUrl(string revision) =>
         $"https://raw.githubusercontent.com/{ModPatchBundle.Repository}/{revision}/Shared_Files/{ModPatchBundle.Manifest}";
+
+    private bool HasDifferentBundledExport(ModPatchBundle installed)
+    {
+        using var resource = embedded(EngineArchive);
+        if (resource == null) return false;
+        using var zip = new ZipArchive(resource, ZipArchiveMode.Read);
+        using var entry = zip.GetEntry(Bundle)?.Open();
+        if (entry == null) return false;
+        var bundled = JsonSerializer.Deserialize<ModPatchBundle>(entry, JsonDefaults.Options);
+        return bundled != null && FileOps.HashEquals(installed.SourceRevision, bundled.SourceRevision) &&
+            !FileOps.HashEquals(installed.SourceSha256, bundled.SourceSha256);
+    }
 
     private string ExtractPackage(string name)
     {

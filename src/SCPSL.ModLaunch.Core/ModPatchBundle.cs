@@ -55,7 +55,7 @@ public sealed class ModPatchBundle
             !IsHash(bundle.SourceRevision, 40) || !IsHash(bundle.SourceSha256, 64) ||
             bundle.TargetFramework != "net6.0-windows" || bundle.RuntimeIdentifier != "win-x64" ||
             bundle.EntryPoint != Executable || bundle.SelfContained != false || !bundle.SingleFile ||
-            bundle.Capabilities is null || !bundle.Capabilities.Contains(BundleVersionCapability, StringComparer.Ordinal))
+            bundle.Capabilities is null || (!bundle.SupportsPatchRecord && !bundle.Capabilities.Contains(BundleVersionCapability, StringComparer.Ordinal)))
             throw new InvalidDataException("The ModPatch .NET 6 bundle has an unsupported identity.");
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (bundle.Files is null) throw new InvalidDataException("The ModPatch bundle has no inventory.");

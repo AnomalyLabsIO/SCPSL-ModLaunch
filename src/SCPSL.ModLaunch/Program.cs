@@ -34,6 +34,7 @@ internal static class Program
         string root = LauncherInstallation.ResolveGameDirectory(executable);
         GuiLaunchAction? action;
         bool checkForUpdates;
+        bool? enableFastResources;
         using (var directoryLock = new DirectoryLock(root))
         {
             ApplicationConfiguration.Initialize();
@@ -41,12 +42,15 @@ internal static class Program
             Application.Run(window);
             action = window.SelectedAction;
             checkForUpdates = window.CheckForUpdates;
+            enableFastResources = window.EnableFastResources;
         }
         if (action is null) return 0;
         var start = new ProcessStartInfo(executable) { WorkingDirectory = root, UseShellExecute = false };
         foreach (string argument in GuiLaunchActions.ArgumentsFor(action.Value)) start.ArgumentList.Add(argument);
         if (action != GuiLaunchAction.Restore)
             start.ArgumentList.Add(checkForUpdates ? "--modlaunch-check-updates" : "--modlaunch-no-check-updates");
+        if (action == GuiLaunchAction.Launch && enableFastResources.HasValue)
+            start.ArgumentList.Add(enableFastResources.Value ? "--modlaunch-fast-resources" : "--modlaunch-no-fast-resources");
         start.Environment["MODLAUNCH_GUI_ACTION"] = "1";
         using var process = Process.Start(start) ?? throw new IOException("Could not start the selected launcher action.");
         return 0;
@@ -85,11 +89,13 @@ internal static class Program
             {
                 var launcherVersion = Assembly.GetExecutingAssembly().GetName().Version!;
                 Log($"SCPSL-ModLaunch {launcherVersion.ToString(launcherVersion.Revision > 0 ? 4 : 3)}");
+                var resources = new FastResources(root, Log);
                 if (arguments.ManualRestore)
                 {
                     bool restored = backup.Restore(paths => Confirm("Restore game files",
                         "Restore the retained originals over these changed or missing files?\n\n" + string.Join("\n", paths),
                         "RESTORE", fromGui, interactiveConsole));
+                    if (restored) await resources.UninstallAsync(cancellation.Token);
                     Log(restored ? "Original files restored and verified." : "Restore cancelled.");
                     return restored ? 0 : 1;
                 }
@@ -127,7 +133,11 @@ internal static class Program
                 {
                     cancellation.Token.ThrowIfCancellationRequested();
                     backup.EnsureIdle();
-                    using var game = Process.Start(GameArguments.StartInfo(root, HostRuntime.Resolve().DotnetRoot, arguments.GameArguments))
+                    bool preloadWind = await resources.PrepareLaunchAsync(arguments.EnableFastResources, cancellation.Token);
+                    cancellation.Token.ThrowIfCancellationRequested();
+                    var start = GameArguments.StartInfo(root, HostRuntime.Resolve().DotnetRoot, arguments.GameArguments, preloadWind);
+                    backup.VerifyLaunch(Log);
+                    using var game = Process.Start(start)
                         ?? throw new IOException("SCP:SL could not be started.");
                     gameStarted = true;
                     Log("SCP:SL is running.");
