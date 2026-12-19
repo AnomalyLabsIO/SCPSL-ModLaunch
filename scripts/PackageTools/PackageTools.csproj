@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <UseAppHost>false</UseAppHost>
+    <AssemblyName>SCPSL.ModLaunch.Packaging</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/SCPSL.ModLaunch.Core/SCPSL.ModLaunch.Core.csproj" />
+  </ItemGroup>
+</Project>

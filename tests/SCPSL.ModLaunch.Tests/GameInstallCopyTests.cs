@@ -48,6 +48,41 @@ public sealed class GameInstallCopyTests : IDisposable
     }
 
     [Fact]
+    public void ExtractedLauncherAcceptsAFirstCopyWithoutReplacingItsOfflineComponents()
+    {
+        string cache = Path.Combine(destination, ".modlaunch");
+        string tools = Path.Combine(cache, "tools");
+        string player = Path.Combine(tools, "SCPSL.Modding/fixture/SCPSL.exe");
+        FileOps.WriteJson(Path.Combine(cache, LauncherDistribution.FileName), new LauncherDistribution(true));
+        FileOps.WriteJson(Path.Combine(tools, "ModPatch/bundle.json"), new { });
+        FileOps.WriteJson(Path.Combine(tools, "SCPSL.Modding/snapshot-latest.json"), new { });
+        FileOps.WriteJson(Path.Combine(tools, "MelonLoader/standalone-latest.json"), new { });
+        FileOps.WriteBytes(player, [48]);
+        Directory.CreateDirectory(Path.Combine(destination, "third-party-licenses"));
+        Directory.CreateDirectory(Path.Combine(destination, "docs"));
+        foreach (string name in new[] { "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", LauncherInstallation.ExecutableName + ".sha256" })
+            File.WriteAllText(Path.Combine(destination, name), "distribution file");
+        Assert.True(LauncherInstallation.IsLauncherOnly(destination));
+        Assert.False(LauncherInstallation.HasGameOrRecovery(destination));
+        Assert.False(ModLaunchSettings.Load(destination).CheckForUpdates);
+        string journal = Path.Combine(cache, "session.json");
+        File.WriteAllText(journal, "pending");
+        Assert.False(LauncherInstallation.IsLauncherOnly(destination));
+        File.Delete(journal);
+        string other = Path.Combine(destination, "unrelated.txt");
+        File.WriteAllText(other, "keep");
+        Assert.Throws<IOException>(() => GameInstallCopy.Copy(Source, destination, new Capture(), default));
+        File.Delete(other);
+        GameInstallCopy.Copy(Source, destination, new Capture(), default);
+        Assert.Equal(game.Originals["SCPSL.exe"], File.ReadAllBytes(Path.Combine(destination, "SCPSL.exe")));
+        Assert.Equal(new byte[] { 48 }, File.ReadAllBytes(player));
+        Assert.False(LauncherInstallation.IsLauncherOnly(destination));
+        Assert.True(LauncherInstallation.HasGameOrRecovery(destination));
+        new ModLaunchSettings { CheckForUpdates = true }.Save(destination);
+        Assert.True(ModLaunchSettings.Load(destination).CheckForUpdates);
+    }
+
+    [Fact]
     public void CopyIncludesNestedAndEmptyDirectoriesAndPreservesBothLaunchers()
     {
         game.Write(LauncherInstallation.ExecutableName, "old launcher"u8.ToArray());
@@ -176,10 +211,9 @@ public sealed class GameInstallCopyTests : IDisposable
         File.WriteAllText(privateFile, "preserve");
         var progress = new List<GameCopyProgress>();
         long expected = replacement.Length + 2;
-        var resources = new FastResources(destination, _ => { });
         using var locked = File.Open(unchanged, FileMode.Open, FileAccess.Read, FileShare.Read);
         using var player = File.Open(target, FileMode.Open, FileAccess.Read, FileShare.Read);
-        int count = await GameInstallCopy.RefreshAsync(Source, destination, new Capture(progress.Add), default, _ => expected, resources);
+        int count = await GameInstallCopy.RefreshAsync(Source, destination, new Capture(progress.Add), default, _ => expected);
         Assert.Equal(3, count);
         Assert.Equal(expected, progress[^1].Total);
         Assert.Equal(replacement, File.ReadAllBytes(changed));
@@ -190,7 +224,7 @@ public sealed class GameInstallCopyTests : IDisposable
         Assert.Empty(File.ReadAllBytes(Path.Combine(destination, "music/empty.file")));
         Assert.Equal("preserve", File.ReadAllText(privateFile));
         Assert.Equal(0, await GameInstallCopy.RefreshAsync(Source, destination, new Capture(), default,
-            _ => throw new InvalidOperationException("Nothing to stage."), resources));
+            _ => throw new InvalidOperationException("Nothing to stage.")));
         Assert.Empty(Directory.GetDirectories(destination, ".modlaunch-copy-*"));
     }
 
@@ -218,9 +252,8 @@ public sealed class GameInstallCopyTests : IDisposable
         string before = Path.Combine(destination, "UnityPlayer.dll");
         game.Write("UnityPlayer.dll", [4, 5, 6]);
         game.Write("new/music", [1]);
-        var resources = new FastResources(destination, _ => { });
         await Assert.ThrowsAsync<IOException>(() => GameInstallCopy.RefreshAsync(Source, destination,
-            new Capture(), default, _ => 3, resources));
+            new Capture(), default, _ => 3));
         using var cancel = new CancellationTokenSource();
         await Assert.ThrowsAsync<OperationCanceledException>(() => GameInstallCopy.RefreshAsync(Source, destination,
             new Capture(p => { if (p.Copied != 0) cancel.Cancel(); }), cancel.Token));
@@ -248,7 +281,7 @@ public sealed class GameInstallCopyTests : IDisposable
     }
 
     [Fact]
-    public async Task RefreshRejectsOverlappingPathsAndInvalidSelectionsBeforeRestoring()
+    public async Task RefreshRejectsOverlappingPathsAndInvalidSelectionsBeforeCopying()
     {
         GameInstallCopy.Copy(Source, destination, new Capture(), default);
         string player = Path.Combine(destination, "SCPSL.exe");

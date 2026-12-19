@@ -60,11 +60,13 @@ internal sealed class LauncherWindow : Form
     {
         this.root = root;
         theme = LauncherThemePreferences.Load(root);
+        bool preferFastResources = false;
         try
         {
             var settings = ModLaunchSettings.Load(root);
             checkUpdates.Checked = settings.CheckForUpdates;
-            fastResources.Checked = FastResources.GetLaunchSelection(root, settings.EnableFastResources).Checked;
+            preferFastResources = settings.EnableFastResources;
+            fastResources.Checked = FastResources.GetLaunchSelection(root, preferFastResources).Checked;
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
@@ -137,8 +139,8 @@ internal sealed class LauncherWindow : Form
         unpatch.Click += (_, _) => SelectAction(GuiLaunchAction.Restore);
         copy.Click += async (_, _) =>
         {
-            GameCopyWindow.ChooseAndCopy(root, this);
-            // Unpatch can have completed even if a later copy step failed or was cancelled.
+            if (GameCopyWindow.ChooseAndCopy(root, this) && fastResources.Enabled)
+                fastResources.Checked = FastResources.GetLaunchSelection(root, preferFastResources).Checked;
             await RefreshAsync();
         };
         checkUpdates.Click += (_, _) => SavePreference(checkUpdates);
@@ -151,6 +153,7 @@ internal sealed class LauncherWindow : Form
                 if (option == checkUpdates) settings.CheckForUpdates = option.Checked;
                 else settings.EnableFastResources = option.Checked;
                 settings.Save(root);
+                preferFastResources = settings.EnableFastResources;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
             {

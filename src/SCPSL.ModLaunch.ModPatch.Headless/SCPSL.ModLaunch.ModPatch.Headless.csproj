@@ -1,14 +1,19 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <OutputType>Exe</OutputType>
+    <!-- The launcher runs this code in a child process of its own EXE. -->
+    <OutputType Condition="'$(ModLaunchWorker)' != 'true'">Exe</OutputType>
+    <GenerateDependencyFile Condition="'$(ModLaunchWorker)' == 'true'">false</GenerateDependencyFile>
+    <SelfContained>false</SelfContained>
     <AssemblyName>SCPSL-ModLaunch.ModPatch.Headless</AssemblyName>
     <RootNamespace>SCPSL.ModLaunch.ModPatch.Headless</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../SCPSL.ModLaunch.Core/SCPSL.ModLaunch.Core.csproj" />
+    <ProjectReference Include="../SCPSL.ModLaunch.Core/SCPSL.ModLaunch.Core.csproj"
+                      GlobalPropertiesToRemove="ModLaunchWorker" />
     <InternalsVisibleTo Include="SCPSL.ModLaunch.Tests" />
+    <InternalsVisibleTo Include="SCPSL-ModLaunch" />
   </ItemGroup>
-  <ItemGroup>
+  <ItemGroup Condition="'$(ModLaunchWorker)' != 'true'">
     <Content Include="../../vendor/ModPatch/*.txt" Link="ThirdParty/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../vendor/ModPatch/PROVENANCE.md" Link="ThirdParty/ModPatch-PROVENANCE.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

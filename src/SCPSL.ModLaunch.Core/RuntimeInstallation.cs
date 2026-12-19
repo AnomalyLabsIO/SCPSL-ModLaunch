@@ -11,8 +11,17 @@ public sealed class RuntimeOwnership
     public int SchemaVersion { get; set; } = 1;
     public List<string> OwnedPaths { get; set; } = [];
     public string Fingerprint { get; set; } = "";
+    // Before split updates, Fingerprint identified the Full archive for both components.
+    public string? ModdingArchiveSha256 { get; set; }
     public List<PreparedFile> Files { get; set; } = [];
     public List<string>? InstalledPaths { get; set; }
+}
+
+internal readonly record struct RuntimeStatus(bool Loader, bool Tool)
+{
+    internal bool Complete => Loader && Tool;
+    internal bool Includes(string path) => path == FastResources.Executable ? Tool :
+        Loader && path.StartsWith("MelonLoader/", StringComparison.Ordinal);
 }
 
 public static class RuntimeInstallation
@@ -28,28 +37,26 @@ public static class RuntimeInstallation
     private static readonly string[] RequiredRuntimePaths =
         ["MelonLoader/net6/MelonLoader.dll", "MelonLoader/net6/Il2CppInterop.Runtime.dll", "MelonLoader/net6/MelonLoader.runtimeconfig.json", "MelonLoader/net6/MelonLoader.deps.json"];
     private const string Generator = "MelonLoader/Dependencies/Il2CppAssemblyGenerator/Il2CppAssemblyGenerator";
-    internal static readonly string[] RequiredDistributionPaths =
+    internal static readonly string[] RequiredLoaderPaths =
     [
-        FastResources.Executable, Bootstrap, "MelonLoader/net6/MelonLoader.dll", "MelonLoader/net6/MelonLoader.NativeHost.dll",
+        Bootstrap, "MelonLoader/net6/MelonLoader.dll", "MelonLoader/net6/MelonLoader.NativeHost.dll",
         "MelonLoader/net6/MelonLoader.runtimeconfig.json", "MelonLoader/net6/Il2CppInterop.Runtime.dll",
         "MelonLoader/net6/MonoMod.RuntimeDetour.dll", "MelonLoader/Dependencies/CompatibilityLayers/Northwood_SCPSL_Il2Cpp.dll",
         "MelonLoader/Dependencies/SupportModules/Il2Cpp.dll", Generator + ".dll", Generator + ".exe",
         Generator + ".runtimeconfig.json", Generator + ".deps.json", "MelonLoader/Documentation/LICENSE.md",
         "MelonLoader/Documentation/NOTICE.txt"
     ];
+    internal static readonly string[] RequiredDistributionPaths = [FastResources.Executable, .. RequiredLoaderPaths];
 
     internal static bool IsDistributionPath(string path)
     {
         if (path == FastResources.Executable) return true;
         if (!path.StartsWith("MelonLoader/", StringComparison.Ordinal) || IsGeneratedAssembly(path) || IsMutable(path) ||
             ProxyNames.Contains(Path.GetFileName(path), StringComparer.OrdinalIgnoreCase)) return false;
-        // The loader owns its logs, downloaded packages and generated assemblies.
-        const string generator = "MelonLoader/Dependencies/Il2CppAssemblyGenerator/";
-        return path.StartsWith("MelonLoader/net6/", StringComparison.Ordinal) ||
-            path.StartsWith("MelonLoader/Documentation/", StringComparison.Ordinal) ||
-            path.StartsWith("MelonLoader/Dependencies/CompatibilityLayers/", StringComparison.Ordinal) ||
-            path.StartsWith("MelonLoader/Dependencies/SupportModules/", StringComparison.Ordinal) ||
-            path.StartsWith(generator, StringComparison.Ordinal) && !path[generator.Length..].Contains('/');
+        // The distribution contains only direct children. Subdirectories can hold loader downloads.
+        return path[..path.LastIndexOf('/')] is "MelonLoader/net6" or "MelonLoader/Documentation" or
+            "MelonLoader/Dependencies/CompatibilityLayers" or "MelonLoader/Dependencies/SupportModules" or
+            "MelonLoader/Dependencies/Il2CppAssemblyGenerator";
     }
 
     public static void Preflight(string root, bool skipMelonLoader = false, bool allowBoundVersionProxy = false)
@@ -67,23 +74,15 @@ public static class RuntimeInstallation
             if (!File.Exists(path)) continue;
             var recorded = owner.Files.SingleOrDefault(file => file.RelativePath == relative);
             string observed = FileOps.Hash(path);
-            // The previous installer wrote the incoming identity before replacing the plugin.
-            // An interrupted upgrade can still have the earlier, cached copy on disk.
-            bool previousPlugin = relative == BootstrapPluginPath && owner.SchemaVersion == 3 &&
-                owner.Fingerprint == "" && owner.InstalledPaths?.Contains(relative) == true &&
-                File.Exists(FileOps.SafePath(root, PersistentInstallation.LegacyPendingRuntimePath)) &&
-                ArtifactCache.Matches(FileOps.SafePath(root, $".modlaunch/bootstrap/{observed}/{Path.GetFileName(relative)}"), observed);
-            if (recorded == null || !owner.OwnedPaths.Contains(relative) ||
-                !FileOps.HashEquals(observed, recorded.Sha256) && !previousPlugin)
+            // The player now bootstraps MelonLoader directly. Archive this exact legacy
+            // plugin even on installs that predate our runtime ownership manifest.
+            if (relative != BootstrapPluginPath && (recorded == null || !owner.OwnedPaths.Contains(relative) ||
+                !FileOps.HashEquals(observed, recorded.Sha256)))
             {
-                if (relative == BootstrapPluginPath)
-                    throw new IOException($"An unowned bootstrap plugin would load a second time. Move {relative} out of Plugins before launching.");
                 log($"Leaving unowned file in place: {relative}.");
                 continue;
             }
-            PreserveRuntimeFile(root, relative, observed, log);
-            RequireRuntimeObservation(path, observed);
-            File.Delete(path);
+            ArchiveFile(root, relative, observed, log);
             log($"Retired {relative}.");
         }
     }
@@ -103,23 +102,32 @@ public static class RuntimeInstallation
             throw new InvalidDataException("An existing MelonLoader installation is not owned by SCPSL-ModLaunch. Remove its runtime before using this tool; preserve your user folders.");
     }
 
-    internal static bool ValidatePersistentRuntime(string root, string fingerprint, IEnumerable<string>? expected = null)
+    internal static bool ValidatePersistentRuntime(string root, string fingerprint) =>
+        CheckPersistentRuntime(root, fingerprint, fingerprint).Complete;
+
+    internal static RuntimeStatus CheckPersistentRuntime(string root, string loaderDigest, string moddingDigest,
+        IEnumerable<string>? expectedLoader = null)
     {
         var owner = ReadOwnership(root);
-        if (owner.SchemaVersion != DistributionSchema || owner.Fingerprint != fingerprint || string.IsNullOrWhiteSpace(fingerprint)) return false;
+        if (owner.SchemaVersion != DistributionSchema) return default;
         var installed = owner.InstalledPaths?.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (installed == null || installed.Count != owner.InstalledPaths!.Count || !RequiredDistributionPaths.All(installed.Contains) ||
-            expected != null && !installed.SetEquals(expected)) return false;
+        if (installed == null || installed.Count != owner.InstalledPaths!.Count) return default;
         var owned = owner.OwnedPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var identities = owner.Files.ToDictionary(file => file.RelativePath, StringComparer.OrdinalIgnoreCase);
-        foreach (string relative in installed)
+        bool tool = installed.Remove(FastResources.Executable) && !string.IsNullOrWhiteSpace(moddingDigest) &&
+            (owner.ModdingArchiveSha256 ?? owner.Fingerprint) == moddingDigest && Matches(FastResources.Executable);
+        bool loader = !string.IsNullOrWhiteSpace(loaderDigest) && owner.Fingerprint == loaderDigest &&
+            RequiredLoaderPaths.All(installed.Contains) && (expectedLoader == null || installed.SetEquals(expectedLoader)) &&
+            installed.All(Matches);
+        return new(loader, tool);
+
+        bool Matches(string relative)
         {
             if (!IsDistributionPath(relative) || !owned.Contains(relative) ||
                 !identities.TryGetValue(relative, out var file)) return false;
             string path = RuntimePath(root, relative);
-            if (!File.Exists(path) || relative != Bootstrap && !FileOps.HashEquals(FileOps.Hash(path), file.Sha256)) return false;
+            return File.Exists(path) && (relative == Bootstrap || FileOps.HashEquals(FileOps.Hash(path), file.Sha256));
         }
-        return true;
     }
 
     public static void InstallPersistentFiles(string root, PreparedSession prepared, Action<string>? log = null, FileVerificationCache? verification = null)
@@ -134,17 +142,21 @@ public static class RuntimeInstallation
         => InstallFromStage(root, stage, files, fingerprint, delegateGeneration: false, log);
 
     internal static void InstallPersistentRuntime(string root, string stage, IReadOnlyList<PreparedFile> files, string fingerprint,
-        Action<string>? log = null)
-        => InstallFromStage(root, stage, files, fingerprint, delegateGeneration: true, log);
+        Action<string>? log = null, string? moddingDigest = null, RuntimeStatus reuse = default)
+        => InstallFromStage(root, stage, files, fingerprint, delegateGeneration: true, log, moddingDigest ?? fingerprint, reuse);
 
     private static void InstallFromStage(string root, string stage, IReadOnlyList<PreparedFile> files, string fingerprint,
-        bool delegateGeneration, Action<string>? log)
+        bool delegateGeneration, Action<string>? log, string? moddingDigest = null, RuntimeStatus reuse = default)
     {
         string marker = FileOps.SafePath(root, ".modlaunch/runtime-owner.json");
         RuntimeOwnership ownership = ReadOwnership(root);
         var previous = ownership.Files.ToDictionary(x => x.RelativePath, StringComparer.OrdinalIgnoreCase);
         var owned = ownership.OwnedPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var incoming = new Dictionary<string, PreparedFile>(StringComparer.OrdinalIgnoreCase);
+        // Retain the verified component in the ownership inventory without staging or writing it.
+        foreach (string path in ownership.InstalledPaths ?? [])
+            if (reuse.Includes(path))
+                incoming.Add(path, previous[path]);
         var observed = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         var displaced = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in files)
@@ -178,11 +190,12 @@ public static class RuntimeInstallation
         var merged = new Dictionary<string, PreparedFile>(previous, StringComparer.OrdinalIgnoreCase);
         foreach (var file in files) merged[file.RelativePath] = file with { SourcePath = null };
         ownership.SchemaVersion = delegateGeneration ? DistributionSchema : 2;
-        ownership.Fingerprint = "";
+        ownership.Fingerprint = reuse.Loader ? fingerprint : "";
+        ownership.ModdingArchiveSha256 = reuse.Tool ? moddingDigest : "";
         ownership.Files = merged.Values.ToList();
         ownership.OwnedPaths = owned.Union(incoming.Keys).OrderBy(x => x, StringComparer.Ordinal).ToList();
         FileOps.WriteJson(marker, ownership);
-        log?.Invoke(delegateGeneration ? $"Installing {files.Count} MelonLoader runtime files..." :
+        log?.Invoke(delegateGeneration ? $"Installing runtime files ({files.Count})..." :
             $"Installing {files.Count} persistent MelonLoader runtime/generated files...");
         foreach (var file in files)
         {
@@ -205,6 +218,7 @@ public static class RuntimeInstallation
         }
         foreach (string stale in owned.Except(incoming.Keys, StringComparer.OrdinalIgnoreCase).ToArray())
         {
+            if (reuse.Includes(stale)) continue;
             string target = RuntimePath(root, stale);
             if (!delegateGeneration && IsMutable(stale)) continue;
             if (File.Exists(target) && !IsMutable(stale) && (!delegateGeneration || IsDistributionPath(stale)))
@@ -220,6 +234,7 @@ public static class RuntimeInstallation
             ownership.Files.RemoveAll(x => x.RelativePath.Equals(stale, StringComparison.OrdinalIgnoreCase));
         }
         ownership.Fingerprint = fingerprint;
+        ownership.ModdingArchiveSha256 = moddingDigest;
         ownership.InstalledPaths = incoming.Keys.OrderBy(x => x, StringComparer.Ordinal).ToList();
         FileOps.WriteJson(marker, ownership);
         foreach (string folder in new[] { "Mods", "Plugins", "UserData", "UserLibs" }) Directory.CreateDirectory(FileOps.SafePath(root, folder));
@@ -267,7 +282,16 @@ public static class RuntimeInstallation
             throw new IOException($"A MelonLoader file changed during installation: {path}");
     }
 
-    internal static void PreserveRuntimeFile(string root, string relative, string expectedHash, Action<string>? log = null)
+    internal static string ArchiveFile(string root, string relative, string expectedHash, Action<string>? log = null)
+    {
+        string preserved = PreserveRuntimeFile(root, relative, expectedHash, log);
+        string path = FileOps.SafePath(root, relative);
+        RequireRuntimeObservation(path, expectedHash);
+        File.Delete(path);
+        return preserved;
+    }
+
+    internal static string PreserveRuntimeFile(string root, string relative, string expectedHash, Action<string>? log = null)
     {
         if (!IsHash(expectedHash)) throw new InvalidDataException("Cannot preserve a runtime file without a SHA-256 hash.");
         string source = FileOps.SafePath(root, relative);
@@ -275,12 +299,13 @@ public static class RuntimeInstallation
         if (File.Exists(preserved))
         {
             if (!FileOps.HashEquals(FileOps.Hash(preserved), expectedHash))
-                throw new InvalidDataException($"The preserved MelonLoader file failed hash verification: {preserved}");
-            return;
+                throw new InvalidDataException($"The preserved runtime file failed hash verification: {preserved}");
+            return preserved;
         }
 
         FileOps.CopyVerified(source, preserved, expectedHash);
         log?.Invoke($"Preserved existing MelonLoader file {relative} in .modlaunch/runtime-history.");
+        return preserved;
     }
 
     /// <summary>Records only the outputs explicitly listed by a completed owned generator run.</summary>

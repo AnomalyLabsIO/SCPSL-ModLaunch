@@ -159,6 +159,74 @@ public sealed class FastResourcesTests
         Assert.True(File.Exists(Path.Combine(game.Root, FastResources.Receipt)));
     }
 
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("unowned")]
+    [InlineData("changed")]
+    [InlineData("conflict")]
+    public async Task StandaloneUnpatchRestoresWithOnlyTheVerifiedCachedTool(string condition)
+    {
+        using var game = Installed();
+        using var feed = new ModdingFeed();
+        using var http = new HttpClient(feed);
+        var tools = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), http, _ => { });
+        await ModdingFeed.InstallOffline(game, tools.Modding);
+        string oldTool = Path.Combine(game.Root, FastResources.Executable);
+        string receipt = Path.Combine(game.Root, FastResources.Receipt);
+        if (condition == "missing") File.Delete(oldTool);
+        else if (condition == "unowned") File.Delete(Path.Combine(game.Root, ".modlaunch/runtime-owner.json"));
+        else game.Write(FastResources.Executable, [87]);
+        byte[]? old = File.Exists(oldTool) ? File.ReadAllBytes(oldTool) : null;
+        game.Write(FastResources.Receipt, [42]);
+        string? staged = null;
+        var resources = new FastResources(game.Root, _ => { }, (exe, args, root, _, _, _, _) =>
+        {
+            Assert.StartsWith(Path.Combine(game.Root, ".modlaunch", "temporary"), exe);
+            Assert.Equal("runtime", File.ReadAllText(exe));
+            Assert.Equal(new[] { "restore", game.Root }, args);
+            Assert.Equal(game.Root, root);
+            staged = exe;
+            if (condition == "conflict") throw new IOException("asset conflict");
+            File.Delete(receipt);
+            return Task.FromResult("");
+        }, () => Host(game));
+        if (condition == "conflict") await Assert.ThrowsAsync<IOException>(() => resources.UninstallAsync(default, tools));
+        else await resources.UninstallAsync(default, tools);
+        Assert.NotNull(staged);
+        Assert.False(Directory.Exists(Path.GetDirectoryName(staged)));
+        Assert.Empty(feed.Requests);
+        Assert.Equal(condition == "conflict", File.Exists(receipt));
+        Assert.Equal(old, File.Exists(oldTool) ? File.ReadAllBytes(oldTool) : null);
+    }
+
+    [Fact]
+    public async Task StandaloneUnpatchWithoutLocalToolsFetchesOnlyMinimalWhenUpdatesAreEnabled()
+    {
+        using var game = Installed();
+        using var feed = new ModdingFeed();
+        using var http = new HttpClient(feed);
+        var tools = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), http, _ => { });
+        string receipt = Path.Combine(game.Root, FastResources.Receipt);
+        game.Write(FastResources.Receipt, [42]);
+        File.Delete(Path.Combine(game.Root, FastResources.Executable));
+        feed.Publish("player", "loader");
+        var resources = new FastResources(game.Root, _ => { }, (exe, _, _, _, _, _, _) =>
+        {
+            Assert.Equal("runtime", File.ReadAllText(exe));
+            File.Delete(receipt);
+            return Task.FromResult("");
+        }, () => Host(game));
+        new ModLaunchSettings { CheckForUpdates = false }.Save(game.Root);
+        await Assert.ThrowsAsync<IOException>(() => resources.UninstallAsync(default, tools));
+        Assert.True(File.Exists(receipt));
+        Assert.Empty(feed.Requests);
+        new ModLaunchSettings { CheckForUpdates = true }.Save(game.Root);
+        await resources.UninstallAsync(default, tools);
+        Assert.False(File.Exists(receipt));
+        Assert.EndsWith("/" + ModdingSource.Minimal, Assert.Single(feed.Requests.Where(url => url.EndsWith(".zip"))));
+        Assert.All(feed.Requests, url => Assert.Contains("/SCPSL.Modding/", url));
+    }
+
     [Fact]
     public void FlagsAreExplicitAndOnlyApplyToLaunch()
     {
@@ -175,40 +243,32 @@ public sealed class FastResourcesTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task GameCopyRestoresAudioBeforeComparingAndStopsOnConflict(bool conflict)
+    public async Task GameCopyReplacesAudioWithoutNeedingTheOldToolOrUndoReceipt(bool damagedReceipt)
     {
-        using var game = Installed();
+        using var game = new TestGame();
         using var source = new TestGame();
         const string audio = "SCPSL_Data/resources.assets";
         source.Write(audio, [12, 34]);
         source.Write("new.file", [90]);
         game.Write(audio, [56, 78]);
-        game.Write(FastResources.Receipt, """{"Enabled":true}"""u8.ToArray());
-        var resources = new FastResources(game.Root, _ => { }, (_, args, _, _, _, _, _) =>
-        {
-            Assert.Equal("restore", args.First());
-            Assert.False(File.Exists(Path.Combine(game.Root, "new.file")));
-            if (conflict) throw new IOException("asset changed");
-            game.Write(audio, [12, 34]);
-            File.Delete(Path.Combine(game.Root, FastResources.Receipt));
-            return Task.FromResult("");
-        }, () => Host(game));
-        var copy = GameInstallCopy.RefreshAsync(Path.Combine(source.Root, "SCPSL.exe"), game.Root,
-            new Progress<GameCopyProgress>(), default, _ => 1, resources);
-        if (conflict)
-        {
-            var error = await Assert.ThrowsAsync<IOException>(() => copy);
-            Assert.Equal("asset changed", error.Message);
-            Assert.Equal(new byte[] { 56, 78 }, File.ReadAllBytes(Path.Combine(game.Root, audio)));
-            Assert.False(File.Exists(Path.Combine(game.Root, "new.file")));
-        }
-        else
-        {
-            Assert.Equal(1, await copy);
-            Assert.Equal(new byte[] { 12, 34 }, File.ReadAllBytes(Path.Combine(game.Root, audio)));
-            Assert.True(File.Exists(Path.Combine(game.Root, "new.file")));
-        }
-        Assert.Equal(conflict, FastResources.IsEnabled(game.Root));
+        if (!damagedReceipt) game.Write(FastResources.Executable, [23]);
+        byte[] receipt = damagedReceipt ? [77] : """{"Enabled":true}"""u8.ToArray();
+        game.Write(FastResources.Receipt, receipt);
+        string original = Path.Combine(game.Root, FastResources.Receipt);
+        string history = Path.Combine(game.Root, ".modlaunch/runtime-history", FileOps.Hash(original), FastResources.Receipt + ".bak");
+        Task<int> Copy(long available) => GameInstallCopy.RefreshAsync(Path.Combine(source.Root, "SCPSL.exe"), game.Root,
+            new Progress<GameCopyProgress>(), default, _ => available);
+        await Assert.ThrowsAsync<IOException>(() => Copy(2));
+        Assert.Equal(receipt, File.ReadAllBytes(original));
+        Assert.False(File.Exists(history));
+        Assert.Equal(new byte[] { 56, 78 }, File.ReadAllBytes(Path.Combine(game.Root, audio)));
+        Assert.Equal(2, await Copy(3));
+        Assert.Equal(new byte[] { 12, 34 }, File.ReadAllBytes(Path.Combine(game.Root, audio)));
+        Assert.True(File.Exists(Path.Combine(game.Root, "new.file")));
+        Assert.False(File.Exists(original));
+        Assert.Equal(receipt, File.ReadAllBytes(history));
+        if (!damagedReceipt) Assert.Equal(new byte[] { 23 }, File.ReadAllBytes(Path.Combine(game.Root, FastResources.Executable)));
+        Assert.Equal(0, await Copy(0));
     }
 
     private static TestGame Installed()

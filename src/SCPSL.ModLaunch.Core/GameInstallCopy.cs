@@ -27,18 +27,15 @@ public static class GameInstallCopy
 
     // The open launcher already holds this installation's DirectoryLock.
     public static Task<int> RefreshAsync(string gameExecutable, string destination, IProgress<GameCopyProgress> progress, CancellationToken ct) =>
-        RefreshAsync(gameExecutable, destination, progress, ct, FreeSpace, new FastResources(destination, _ => { }));
+        RefreshAsync(gameExecutable, destination, progress, ct, FreeSpace);
 
-    internal static async Task<int> RefreshAsync(string gameExecutable, string destination, IProgress<GameCopyProgress> progress,
-        CancellationToken ct, Func<string, long> freeSpace, FastResources resources)
+    internal static Task<int> RefreshAsync(string gameExecutable, string destination, IProgress<GameCopyProgress> progress,
+        CancellationToken ct, Func<string, long> freeSpace) =>
+        Task.Run(() => Refresh(Inspect(gameExecutable, destination, true, ct), progress, ct, freeSpace), ct);
+
+    private static int Refresh(Install install, IProgress<GameCopyProgress> progress, CancellationToken ct, Func<string, long> freeSpace)
     {
-        var install = Inspect(gameExecutable, destination, true, ct);
         var backup = new GameFileBackup(install.Destination);
-        ct.ThrowIfCancellationRequested();
-        progress.Report(new("", 0, 0, "Unpatching game files…"));
-        backup.UnpatchForCopy();
-        progress.Report(new("", 0, 0, "Restoring FastResources changes…"));
-        await resources.RestoreAsync(ct);
         backup.EnsureIdle();
 
         var changed = new List<Entry>();
@@ -60,8 +57,34 @@ public static class GameInstallCopy
                 changed.Add(file with { Existing = target });
         }
         ct.ThrowIfCancellationRequested();
-        if (changed.Count == 0) return 0;
-        return CopyFiles(install with { Files = changed }, progress, ct, freeSpace, backup);
+        // A clean source replaces patched files directly. No installed tool, undo
+        // receipt or prior ModLaunch backup is needed to repair an older copy.
+        if (changed.Count != 0)
+            return CopyFiles(install with { Files = changed }, progress, ct, freeSpace, backup, Finish);
+        backup.EnsureIdle();
+        Finish();
+        return 0;
+
+        void Finish()
+        {
+            bool Includes(string name) => install.Files.Any(file => file.Relative.Equals(name, StringComparison.OrdinalIgnoreCase));
+            string? archived = null, hash = null;
+            string receipt = FileOps.SafePath(install.Destination, FastResources.Receipt);
+            if (Includes(Path.Combine("SCPSL_Data", "resources.assets")) && File.Exists(receipt))
+            {
+                hash = FileOps.Hash(receipt);
+                archived = RuntimeInstallation.ArchiveFile(install.Destination, FastResources.Receipt, hash);
+            }
+            try
+            {
+                if (Includes("GameAssembly.dll")) backup.RecordCleanCopy();
+            }
+            catch
+            {
+                if (archived != null && !File.Exists(receipt)) FileOps.CopyVerified(archived, receipt, hash!);
+                throw;
+            }
+        }
     }
 
     private static bool SameContents(string source, string destination, byte[] left, byte[] right, CancellationToken ct)
@@ -132,7 +155,7 @@ public static class GameInstallCopy
     }
 
     private static int CopyFiles(Install install, IProgress<GameCopyProgress> progress, CancellationToken ct,
-        Func<string, long> freeSpace, GameFileBackup? backup = null)
+        Func<string, long> freeSpace, GameFileBackup? backup = null, Action? finish = null)
     {
         long total = install.Files.Sum(file => file.Length);
         long available = freeSpace(install.Destination);
@@ -178,7 +201,7 @@ public static class GameInstallCopy
             }
             ct.ThrowIfCancellationRequested();
             backup?.EnsureIdle();
-            Publish(install, stage);
+            Publish(install, stage, finish);
             return install.Files.Count;
         }
         finally
@@ -188,7 +211,7 @@ public static class GameInstallCopy
         }
     }
 
-    private static void Publish(Install install, string stage)
+    private static void Publish(Install install, string stage, Action? finish)
     {
         var directories = new Stack<string>();
         var moved = new Stack<(string Path, string? Original)>();
@@ -222,6 +245,8 @@ public static class GameInstallCopy
                     moved.Push((target, null));
                 }
             }
+            // Keep the rollback copies until the old receipt and patch state are retired.
+            finish?.Invoke();
         }
         catch
         {

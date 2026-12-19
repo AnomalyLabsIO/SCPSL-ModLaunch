@@ -67,21 +67,23 @@ public sealed class FastResources(string root, Action<string> log)
         return false;
     }
 
-    public async Task RestoreAsync(CancellationToken ct)
+    public Task RestoreAsync(CancellationToken ct) => RestoreAsync(ct, null);
+
+    private async Task RestoreAsync(CancellationToken ct, ModdingSource? bundle)
     {
         string receipt = FileOps.SafePath(root, Receipt);
         if (Directory.Exists(receipt)) throw new IOException($"A directory occupies {Receipt}.");
         if (!File.Exists(receipt)) return;
-        await RunAsync("restore", ct);
+        await RunAsync("restore", ct, bundle);
         if (File.Exists(receipt) || Directory.Exists(receipt))
             throw new IOException("FastResources left an undo receipt. Resolve asset conflicts before removing the tool.");
     }
 
     // Restore originals leaves the dormant loader and its caches available for later use.
     // Retire only our unchanged tool, and only once the audio undo data is gone.
-    public async Task UninstallAsync(CancellationToken ct)
+    public async Task UninstallAsync(CancellationToken ct, PersistentTools? tools = null)
     {
-        await RestoreAsync(ct);
+        await RestoreAsync(ct, tools?.Modding);
         new GameFileBackup(root).EnsureIdle();
         string path = FileOps.SafePath(root, Executable);
         if (!File.Exists(path)) return;
@@ -99,19 +101,49 @@ public sealed class FastResources(string root, Action<string> log)
         owner.OwnedPaths.Remove(Executable);
         owner.InstalledPaths?.Remove(Executable);
         owner.Files.Remove(tool);
-        owner.Fingerprint = "";
+        owner.ModdingArchiveSha256 = "";
         FileOps.WriteJson(FileOps.SafePath(root, ".modlaunch/runtime-owner.json"), owner);
     }
 
-    private async Task<string> RunAsync(string action, CancellationToken ct)
+    private async Task<string> RunAsync(string action, CancellationToken ct, ModdingSource? bundle = null)
     {
         new GameFileBackup(root).EnsureIdle();
         string path = FileOps.SafePath(root, Executable);
         var owner = RuntimeInstallation.ReadOwnership(root);
         var tool = owner.Files.SingleOrDefault(file => file.RelativePath == Executable);
-        using var input = File.OpenRead(path);
-        if (tool == null || !owner.OwnedPaths.Contains(Executable) || !FileOps.HashEquals(FileOps.Hash(input), tool.Sha256))
-            throw new InvalidDataException("FastResources is unverified. Use Launch to repair the installation.");
-        return await run(path, [action, root], root, resolveHost().DotnetRoot, log, TimeSpan.FromMinutes(5), ct);
+        if (tool != null && owner.OwnedPaths.Contains(Executable) && File.Exists(path))
+        {
+            using var input = File.OpenRead(path);
+            if (FileOps.HashEquals(FileOps.Hash(input), tool.Sha256)) return await Run(path);
+        }
+        if (action != "restore" || bundle == null)
+            throw new InvalidDataException("FastResources is unverified. Use Copy game files... with a clean installation.");
+
+        // An older standalone install may have no ownership record. Prefer the
+        // verified cache, then fetch only Minimal if this installation allows it.
+        ModdingPackage package;
+        try { package = await bundle.ResolveAsync(null, false, ct); }
+        catch (IOException) when (!ct.IsCancellationRequested && ModLaunchSettings.Load(root).CheckForUpdates)
+        {
+            package = await bundle.ResolveAsync(null, true, ct);
+        }
+        string stage = FileOps.SafePath(root, $".modlaunch/temporary/restore-{Guid.NewGuid():N}");
+        string temporary = FileOps.SafePath(stage, Executable);
+        try
+        {
+            var staged = package.StageFastResources(stage);
+            using var input = File.OpenRead(temporary);
+            if (!FileOps.HashEquals(FileOps.Hash(input), staged.Sha256))
+                throw new InvalidDataException("The cached FastResources tool changed during staging.");
+            return await Run(temporary);
+        }
+        finally
+        {
+            if (File.Exists(temporary)) File.Delete(temporary);
+            if (Directory.Exists(stage)) Directory.Delete(stage);
+        }
+
+        Task<string> Run(string executable) =>
+            run(executable, [action, root], root, resolveHost().DotnetRoot, log, TimeSpan.FromMinutes(5), ct);
     }
 }

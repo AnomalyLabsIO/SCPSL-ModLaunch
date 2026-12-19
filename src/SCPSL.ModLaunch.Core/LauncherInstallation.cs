@@ -27,9 +27,29 @@ public static class LauncherInstallation
         File.Exists(FileOps.SafePath(root, PrivateDirectory + "/session.json")) ||
         new GameFileBackup(root).IsAvailable();
 
-    public static bool IsLauncherOnly(string directory) =>
-        File.Exists(Path.Combine(directory, ExecutableName)) &&
-        !Directory.EnumerateFileSystemEntries(directory).Skip(1).Any();
+    public static bool IsLauncherOnly(string directory)
+    {
+        if (!File.Exists(FileOps.SafePath(directory, ExecutableName))) return false;
+        if (!Directory.EnumerateFileSystemEntries(directory).Skip(1).Any()) return true;
+
+        // Only the published distribution may accompany a fresh game copy. Never
+        // treat an existing backup, recovery journal or unrelated folder as empty.
+        string cache = FileOps.SafePath(directory, PrivateDirectory);
+        if (!File.Exists(FileOps.SafePath(cache, LauncherDistribution.FileName))) return false;
+        string tools = FileOps.SafePath(cache, "tools");
+        return File.Exists(FileOps.SafePath(tools, "ModPatch/bundle.json")) &&
+            File.Exists(FileOps.SafePath(tools, "SCPSL.Modding/snapshot-latest.json")) &&
+            File.Exists(FileOps.SafePath(tools, "MelonLoader/standalone-latest.json")) &&
+            ContainsOnly(directory, [ExecutableName, ExecutableName + ".sha256", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
+                [PrivateDirectory, "docs", "third-party-licenses"]) &&
+            ContainsOnly(cache, [LauncherDistribution.FileName], ["tools"]) &&
+            ContainsOnly(tools, [], ["ModPatch", "SCPSL.Modding", "MelonLoader"]);
+
+        static bool ContainsOnly(string root, string[] files, string[] folders) =>
+            new DirectoryInfo(root).EnumerateFileSystemInfos().All(entry =>
+                !entry.Attributes.HasFlag(FileAttributes.ReparsePoint) &&
+                (entry is DirectoryInfo ? folders : files).Contains(entry.Name, StringComparer.OrdinalIgnoreCase));
+    }
 
     public static string ResolveGameDirectory(string executablePath, bool requireGameFiles = true)
     {

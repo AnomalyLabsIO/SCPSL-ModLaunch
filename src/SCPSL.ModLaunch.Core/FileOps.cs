@@ -53,6 +53,24 @@ public static class FileOps
 
     public static void WriteJson<T>(string path, T value) => WriteBytes(path, JsonSerializer.SerializeToUtf8Bytes(value, JsonDefaults.Options));
 
+    // Windows may briefly lock new executables and state files while inspecting them.
+    // Retry only the atomic rename, leaving the verified staging content intact.
+    private static void Rename(Action move)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try { move(); return; }
+            catch (Exception ex) when (OperatingSystem.IsWindows() && attempt < 4 &&
+                ex is IOException or UnauthorizedAccessException && (ex.HResult & 0xffff) is 5 or 32 or 33)
+            {
+                Thread.Sleep(50 * (attempt + 1));
+            }
+        }
+    }
+
+    internal static void MoveDirectory(string source, string destination) =>
+        Rename(() => Directory.Move(source, destination));
+
     public static void WriteBytes(string path, byte[] bytes)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -65,7 +83,7 @@ public static class FileOps
                 file.Write(bytes);
                 file.Flush(true);
             }
-            File.Move(temp, path, overwrite: true);
+            Rename(() => File.Move(temp, path, overwrite: true));
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
@@ -85,7 +103,7 @@ public static class FileOps
                 output.Flush(true);
             }
             if (!HashEquals(Hash(temp), expectedHash)) throw new InvalidDataException($"Hash mismatch copying {source}.");
-            File.Move(temp, destination, overwrite: true);
+            Rename(() => File.Move(temp, destination, overwrite: true));
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }

@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -68,11 +69,28 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
     internal static T ReadJson<T>(string path) =>
         JsonSerializer.Deserialize<T>(File.ReadAllText(path), JsonDefaults.Options) ?? throw new InvalidDataException($"Empty JSON file: {path}");
 
+    private async Task<HttpResponseMessage> GetAsync(string url, CancellationToken ct)
+    {
+        // A release's checksum and ZIP can fail independently after GitHub returned
+        // its metadata. Retry only a dropped connection, within the original timeout.
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct); }
+            catch (HttpRequestException ex) when (attempt < 2 && !ct.IsCancellationRequested &&
+                url.Contains("/releases/download/", StringComparison.Ordinal) &&
+                ex.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionRefused or SocketError.ConnectionReset })
+            {
+                log("Release download connection interrupted. Retrying…");
+                await Task.Delay(300 * (attempt + 1), ct);
+            }
+        }
+    }
+
     internal async Task<string> GetTextAsync(string url, CancellationToken ct)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(TimeSpan.FromSeconds(30));
-        using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+        using var response = await GetAsync(url, budget.Token);
         response.EnsureSuccessStatusCode();
         if (response.Content.Headers.ContentLength > 8 * 1024 * 1024)
             throw new InvalidDataException($"Remote manifest is too large: {url}");
@@ -88,6 +106,34 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
         return System.Text.Encoding.UTF8.GetString(memory.ToArray());
     }
 
+    internal async Task<string> ReleaseDigestAsync(JsonElement asset, JsonElement[] assets, string url,
+        CancellationToken ct, string? knownDigest = null)
+    {
+        string name = asset.GetProperty("name").GetString()!;
+        string? digest = asset.TryGetProperty("digest", out var value) ? value.GetString() : null;
+        digest = digest?.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) == true ? digest[7..] : null;
+        // An unchanged API digest identifies the previously verified bytes.
+        if ((digest == null || !FileOps.HashEquals(digest, knownDigest)) &&
+            assets.Any(item => item.GetProperty("name").GetString() == name + ".sha256"))
+        {
+            string checksum = ParseChecksum(await GetTextAsync(url + ".sha256", ct), name);
+            if (digest != null && !FileOps.HashEquals(digest, checksum))
+                throw new InvalidDataException($"GitHub and the {name} checksum disagree.");
+            digest = checksum;
+        }
+        if (!IsHash(digest)) throw new InvalidDataException($"Missing {name} release digest.");
+        return digest!.ToUpperInvariant();
+    }
+
+    internal static string ParseChecksum(string text, string asset)
+    {
+        string[] parts = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length is < 1 or > 2 || !IsHash(parts[0]) ||
+            parts.Length == 2 && parts[1].TrimStart('*') != asset)
+            throw new InvalidDataException($"Invalid {asset} SHA-256 sidecar.");
+        return parts[0].ToUpperInvariant();
+    }
+
     internal async Task<string> DownloadAsync(string url, string destination, string expectedHash, bool sha512, CancellationToken ct,
         long maximumBytes = 512L * 1024 * 1024)
     {
@@ -100,7 +146,7 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
         budget.CancelAfter(TimeSpan.FromMinutes(10));
         try
         {
-            using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, budget.Token);
+            using var response = await GetAsync(url, budget.Token);
             response.EnsureSuccessStatusCode();
             if (response.Content.Headers.ContentLength > maximumBytes)
                 throw new InvalidDataException("Download exceeds its size limit.");
@@ -123,54 +169,46 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
-    internal static string ExtractVerified(string zipPath, string destination)
+    internal static string ExtractVerified(string zipPath, string destination, string? expectedHash = null,
+        Func<string, bool>? include = null)
     {
-        string archiveHash = Hash(zipPath);
+        using var input = File.OpenRead(zipPath);
+        string archiveHash = FileOps.Hash(input);
+        if (expectedHash != null && !FileOps.HashEquals(archiveHash, expectedHash))
+            throw new InvalidDataException($"Digest mismatch for {Path.GetFileName(zipPath)}.");
         if (IsVerifiedExtraction(destination, archiveHash)) return destination;
+        input.Position = 0;
+        using var archive = new ZipArchive(input, ZipArchiveMode.Read);
+        var entries = ValidateArchive(archive, destination);
         var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".staging";
-        Directory.CreateDirectory(temporary);
-        try
+        var outputs = new List<PreparedFile>();
+        foreach (var (entry, relative) in entries)
         {
-            using var archive = ZipFile.OpenRead(zipPath);
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var outputs = new List<PreparedFile>();
-            long extracted = 0;
-            foreach (var entry in archive.Entries)
-            {
-                // Unix symlinks and all other special files are disallowed, even on Windows.
-                var fileType = (entry.ExternalAttributes >> 16) & 0xF000;
-                if (fileType is not 0 and not 0x8000 and not 0x4000) throw new InvalidDataException("ZIP contains a special file.");
-                var relative = entry.FullName.Replace('\\', '/').TrimEnd('/');
-                if (relative.Length == 0) continue;
-                var target = SafePath(temporary, relative);
-                if (!seen.Add(relative)) throw new InvalidDataException($"Duplicate ZIP entry: {relative}");
-                if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\')) { Directory.CreateDirectory(target); continue; }
-                extracted = checked(extracted + entry.Length);
-                if (extracted > 2L * 1024 * 1024 * 1024 || seen.Count > 20000) throw new InvalidDataException("Expanded ZIP exceeds its size limit.");
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                entry.ExtractToFile(target, overwrite: false);
-                outputs.Add(new PreparedFile(relative, Hash(target)));
-            }
-            if (outputs.Count == 0) throw new InvalidDataException("The ZIP archive is empty.");
-            File.WriteAllText(Path.Combine(temporary, ".extracted.json"), JsonSerializer.Serialize(new ExtractionManifest(archiveHash, outputs), JsonDefaults.Options));
-            if (Directory.Exists(destination))
-            {
-                // Never recursively delete a pre-existing cache tree. Move it aside for diagnosis.
-                Directory.Move(destination, destination + ".invalid-" + Guid.NewGuid().ToString("N"));
-            }
-            Directory.Move(temporary, destination);
-            return destination;
+            if (include != null && !include(relative)) continue;
+            string target = SafePath(temporary, relative);
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            entry.ExtractToFile(target);
+            if (new FileInfo(target).Length != entry.Length)
+                throw new InvalidDataException($"Incomplete ZIP entry: {relative}.");
+            outputs.Add(new PreparedFile(relative, Hash(target)));
         }
-        finally
-        {
-            // A failed extraction is intentionally retained for diagnosis; it is never reused.
-        }
+        if (outputs.Count == 0) throw new InvalidDataException("The ZIP archive is empty.");
+        File.WriteAllText(SafePath(temporary, ".extracted.json"),
+            JsonSerializer.Serialize(new ExtractionManifest(archiveHash, outputs), JsonDefaults.Options));
+        // Keep pre-existing files for diagnosis. Only a complete extraction can become active.
+        if (Directory.Exists(destination))
+            FileOps.MoveDirectory(destination, destination + ".invalid-" + Guid.NewGuid().ToString("N"));
+        FileOps.MoveDirectory(temporary, destination);
+        return destination;
     }
 
     // The release digest identifies the extracted inventory even after its consumed ZIP is removed.
-    internal static bool IsVerifiedExtraction(string destination, string archiveHash)
+    internal static bool IsVerifiedExtraction(string destination, string archiveHash) =>
+        VerifiedInventory(destination, archiveHash) != null;
+
+    internal static List<PreparedFile>? VerifiedInventory(string destination, string archiveHash)
     {
-        if (!IsHash(archiveHash)) return false;
+        if (!IsHash(archiveHash)) return null;
         var manifest = SafePath(destination, ".extracted.json");
         if (File.Exists(manifest))
         {
@@ -183,12 +221,12 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
                 {
                     var expected = existing.Files.Select(x => x.RelativePath.Replace('\\', '/')).ToHashSet(StringComparer.OrdinalIgnoreCase);
                     if (ExtractionFiles(destination)
-                        .All(x => x == ".extracted.json" || expected.Contains(x))) return true;
+                        .All(x => x == ".extracted.json" || expected.Contains(x))) return existing.Files;
                 }
             }
             catch (Exception ex) when (ex is JsonException or InvalidDataException or IOException) { /* Rebuild corrupt cache from the verified archive. */ }
         }
-        return false;
+        return null;
     }
 
     private static IEnumerable<string> ExtractionFiles(string root)
@@ -261,7 +299,7 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
         foreach (var entry in archive.Entries)
         {
             int type = (entry.ExternalAttributes >> 16) & 0xF000;
-            if (type is not 0 and not 0x8000 and not 0x4000) throw new InvalidDataException("ZIP contains a special file.");
+            if (type is not 0 and not 0x8000 and not 0x4000 || (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0) throw new InvalidDataException("ZIP contains a special file.");
             string relative = entry.FullName.Replace('\\', '/').TrimEnd('/');
             if (relative.Length == 0) continue;
             _ = SafePath(root, relative);

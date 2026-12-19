@@ -75,7 +75,29 @@ public sealed class RuntimeInstallationTests
     }
 
     [Theory]
-    [InlineData(RuntimeInstallation.BootstrapPluginPath)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AlwaysArchivesTheActualLegacyBootstrapAndLeavesOtherPluginsAlone(bool staleOwner)
+    {
+        using var game = new TestGame();
+        const string plugin = RuntimeInstallation.BootstrapPluginPath;
+        game.Write("Plugins/Anomaly.Bootstrap.dll", [17]);
+        if (staleOwner)
+            FileOps.WriteJson(Path.Combine(game.Root, ".modlaunch/runtime-owner.json"), new RuntimeOwnership
+            {
+                SchemaVersion = 3, OwnedPaths = [plugin], Files = [new PreparedFile(plugin, new string('a', 64))]
+            });
+        for (int i = 0; i < 2; i++)
+        {
+            game.Write(plugin, [74]);
+            RuntimeInstallation.PreflightDistribution(game.Root, _ => { });
+            Assert.False(File.Exists(Path.Combine(game.Root, plugin)));
+            Assert.Equal(new byte[] { 74 }, File.ReadAllBytes(Preserved(game, plugin, [74])));
+            Assert.Equal(new byte[] { 17 }, File.ReadAllBytes(Path.Combine(game.Root, "Plugins/Anomaly.Bootstrap.dll")));
+        }
+    }
+
+    [Theory]
     [InlineData("SCPSL.Modding.Core.dll")]
     [InlineData("SCPSL.Modding.Patch.dll")]
     [InlineData(".modding/core/SCPSL.Modding.Core.dll")]
@@ -90,9 +112,7 @@ public sealed class RuntimeInstallationTests
             SchemaVersion = 3, OwnedPaths = [relative], Files = [new PreparedFile(relative, FileOps.Hash(path))]
         });
         game.Write(relative, [74]);
-        if (relative == RuntimeInstallation.BootstrapPluginPath)
-            Assert.Throws<IOException>(() => RuntimeInstallation.PreflightDistribution(game.Root, _ => { }));
-        else RuntimeInstallation.PreflightDistribution(game.Root, _ => { });
+        RuntimeInstallation.PreflightDistribution(game.Root, _ => { });
         Assert.Equal(new byte[] { 74 }, File.ReadAllBytes(path));
         game.Write(relative, [35]);
         RuntimeInstallation.PreflightDistribution(game.Root, _ => { });

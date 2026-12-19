@@ -455,6 +455,9 @@ public sealed class ForkPatchEngineTests
     [InlineData("metadata-change")]
     [InlineData("bundle-change")]
     [InlineData("player-change")]
+    [InlineData("same-player")]
+    [InlineData("player-omitted")]
+    [InlineData("same-player-changed")]
     [InlineData("profile-mismatch")]
     public void LivePatchRequiresBothPreserveModesAndExactOutputs(string scenario)
     {
@@ -465,13 +468,19 @@ public sealed class ForkPatchEngineTests
         if (scenario == "metadata-change") fixture.Game.Write(SessionTransaction.RuntimeMetadataPath, [41]);
         if (scenario == "bundle-change") fixture.Game.Write(GameFileContract.BundleVersionPath, [42]);
         if (scenario == "player-change") fixture.Game.Write("SCPSL.exe", [43]);
+        if (scenario is "same-player" or "player-omitted" or "same-player-changed")
+        {
+            fixture.Report["modifiedFiles"]!.AsArray().RemoveAt(0);
+            if (scenario != "player-omitted") fixture.Originals["SCPSL.exe"] = fixture.LauncherHash;
+            if (scenario == "same-player-changed") fixture.Game.Write("SCPSL.exe", [46]);
+        }
         if (scenario == "profile-mismatch") fixture.Report["metadataVersion"] = 32;
         // The manifest's old stock launcher version must not gate the staged player.
         using var manifest = JsonDocument.Parse(Manifest.Replace("6000.0.43f1", "6000.0.99f1"));
         using var report = JsonDocument.Parse(fixture.Report.ToJsonString());
         ForkPatchEngine.Prepared Validate() => ForkPatchEngine.ValidateResult(report.RootElement, manifest.RootElement,
             fixture.Game.Root, "6000.0.43f1", fixture.LauncherHash, fixture.Originals, preserveBundle: true);
-        if (scenario != "valid")
+        if (scenario is not ("valid" or "same-player"))
         {
             Assert.Throws<InvalidDataException>(() => Validate());
             return;

@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -11,6 +12,41 @@ namespace SCPSL.ModLaunch.Tests;
 
 public sealed class ArtifactCacheTests
 {
+    [Theory]
+    [InlineData("checksum")]
+    [InlineData("zip")]
+    [InlineData("offline")]
+    [InlineData("cancel")]
+    [InlineData("forbidden")]
+    public async Task ReleaseDownloadsRetryOnlyTransientConnectionFailures(string scenario)
+    {
+        using var game = new TestGame();
+        using var cancellation = new CancellationTokenSource();
+        const string url = "https://github.com/example/project/releases/download/v1/file.zip";
+        int attempts = 0;
+        using var handler = new StubHandler(_ =>
+        {
+            attempts++;
+            if (scenario == "forbidden") return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            if (attempts == 1 || scenario == "offline")
+                throw new HttpRequestException("interrupted", new SocketException((int)SocketError.ConnectionRefused));
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("verified") };
+        });
+        using var http = new HttpClient(handler);
+        var cache = new ArtifactCache(http, _ => { if (scenario == "cancel") cancellation.Cancel(); });
+        if (scenario == "zip")
+        {
+            string path = Path.Combine(game.Root, "file.zip");
+            await cache.DownloadAsync(url, path, PersistentTools.Hash("verified"u8.ToArray()), false, default);
+            Assert.Equal("verified", File.ReadAllText(path));
+        }
+        else if (scenario == "checksum") Assert.Equal("verified", await cache.GetTextAsync(url + ".sha256", default));
+        else if (scenario == "cancel")
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cache.GetTextAsync(url, cancellation.Token));
+        else await Assert.ThrowsAsync<HttpRequestException>(() => cache.GetTextAsync(url, default));
+        Assert.Equal(scenario switch { "offline" => 3, "cancel" or "forbidden" => 1, _ => 2 }, handler.Calls);
+    }
+
     [Fact]
     public async Task ValidCachedDownloadDoesNotNeedNetwork()
     {

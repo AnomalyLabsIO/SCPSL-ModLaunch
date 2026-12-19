@@ -13,22 +13,24 @@ public static class GameCopySource
         settings.Save(destination);
     }
 
-    public static string? Find(string destination)
+    public static string? Find(string destination) => Find(destination, null);
+
+    internal static string? Find(string destination, Func<string, bool>? accept)
     {
         string? saved = null;
         try { saved = ModLaunchSettings.Load(destination).CopySource; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException) { }
-        if (Usable(saved, destination)) return saved;
+        if (Usable(saved, destination, accept)) return saved;
         if (!OperatingSystem.IsWindows()) return null;
 
         string? registered = ReadRegistry(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 700330", "InstallLocation");
-        if (Usable(registered, destination)) return registered;
+        if (Usable(registered, destination, accept)) return registered;
         return FindSteamInstall(destination,
         [
             ReadRegistry(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath"),
             ReadRegistry(@"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Steam")
-        ]);
+        ], accept);
     }
 
     private static string? ReadRegistry(string key, string value)
@@ -38,7 +40,7 @@ public static class GameCopySource
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return null; }
     }
 
-    internal static string? FindSteamInstall(string destination, IEnumerable<string?> roots)
+    internal static string? FindSteamInstall(string destination, IEnumerable<string?> roots, Func<string, bool>? accept = null)
     {
         foreach (string? root in roots.Distinct(StringComparer.OrdinalIgnoreCase))
         {
@@ -61,13 +63,14 @@ public static class GameCopySource
         string? FromLibrary(string library)
         {
             string folder = Path.Combine(library, "steamapps", "common", "SCP Secret Laboratory");
-            return Usable(folder, destination) ? folder : null;
+            return Usable(folder, destination, accept) ? folder : null;
         }
     }
 
-    private static bool Usable(string? folder, string destination) =>
+    private static bool Usable(string? folder, string destination, Func<string, bool>? accept) =>
         !string.IsNullOrWhiteSpace(folder) && Path.IsPathFullyQualified(folder) &&
-        File.Exists(Path.Combine(folder, ModdingPackage.Player)) && !Overlaps(folder, destination);
+        File.Exists(Path.Combine(folder, ModdingPackage.Player)) && !Overlaps(folder, destination) &&
+        (accept == null || accept(folder));
 
     internal static bool Overlaps(string source, string destination)
     {

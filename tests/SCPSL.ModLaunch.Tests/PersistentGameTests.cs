@@ -25,15 +25,23 @@ public sealed class PersistentGameTests
         const string interop = "MelonLoader/Il2CppAssemblies/cached.dll";
         const string winHttp = "winhttp.dll";
         string PathOf(string name) => Path.Combine(game.Root, name);
-        var tools = new PersistentTools(PathOf(".modlaunch"), http, feed.Embedded, _ => { }, _ => StampedTools.ModPatchVersion);
+        var tools = new PersistentTools(PathOf(".modlaunch"), http,
+            name => File.OpenRead(ModdingFeed.Vendor("ModPatch", name)), _ => { }, _ => StampedTools.ModPatchVersion);
+        await ModdingFeed.InstallOffline(game, tools.Modding);
         int patches = 0;
-        var installer = new PersistentInstallation(game.Root, tools, feed.Embedded, _ => { },
+        bool interrupt = false;
+        string launcher = PathOf(LauncherInstallation.ExecutableName);
+        var installer = new PersistentInstallation(game.Root, tools, launcher, message =>
+            {
+                if (interrupt && message.StartsWith("Installing runtime files")) throw new IOException("Test interruption");
+            },
             () => new HostRuntimeInfo(game.Root, PathOf("host/fxr/6/hostfxr.dll"), new Version(6, 0)),
-            async (_, args, target, _, _, _, _) =>
+            async (worker, args, target, _, _, _, _) =>
             {
                 string[] options = args.ToArray();
                 string Value(string name) => options[Array.IndexOf(options, name) + 1];
-                Assert.Equal("patch-live", options[0]);
+                Assert.Equal(launcher, worker);
+                Assert.Equal(PersistentInstallation.WorkerArgument, options[0]);
                 Assert.Equal(game.Root, target);
                 Assert.Equal(game.Root, Value("--game-dir"));
                 Assert.Equal(FileOps.SafePath(game.Root, ".modlaunch/backup/" + Metadata), Value("--original-metadata"));
@@ -99,22 +107,54 @@ public sealed class PersistentGameTests
         Assert.Equal(1, patches);
 
         feed.Publish("player", "new loader");
+        await Prepare(patch: true, updates: true);
+        Assert.DoesNotContain(feed.Requests, path => path.Contains("/MelonLoader/"));
+        Assert.Equal("loader", File.ReadAllText(PathOf(loader)));
         await Prepare(updates: true);
         Assert.Equal(1, patches);
         Assert.Equal("new loader", File.ReadAllText(PathOf(loader)));
-        var release = FileOps.ReadJson<ModdingRelease>(PathOf(".modlaunch/tools/SCPSL.Modding/release.json"));
-        Assert.Equal(release.ArchiveSha256, RuntimeInstallation.ReadOwnership(game.Root).Fingerprint);
+        var modding = FileOps.ReadJson<ModdingRelease>(PathOf(".modlaunch/tools/SCPSL.Modding/snapshot-latest.json"));
+        Assert.Equal(modding.ArchiveSha256, RuntimeInstallation.ReadOwnership(game.Root).ModdingArchiveSha256);
+        Assert.Equal(PersistentTools.Hash(feed.LoaderPayload!), RuntimeInstallation.ReadOwnership(game.Root).Fingerprint);
 
-        // Simulate an interruption with one partially written runtime file and a newer release available.
-        FileOps.WriteJson(PathOf(PersistentInstallation.PendingRuntimePath), release);
+        // Both the release tags and publication timestamps stay fixed across these updates.
+        feed.Requests.Clear();
+        var playerTime = File.GetLastWriteTimeUtc(PathOf("SCPSL.exe"));
+        var toolTime = File.GetLastWriteTimeUtc(PathOf(FastResources.Executable));
+        feed.Publish(loader: "loader hotfix");
+        await Prepare(updates: true);
+        Assert.EndsWith("/MelonLoader.win-x64.zip", Assert.Single(feed.Requests.Where(url => url.EndsWith(".zip"))));
+        Assert.Equal("loader hotfix", File.ReadAllText(PathOf(loader)));
+        Assert.Equal(playerTime, File.GetLastWriteTimeUtc(PathOf("SCPSL.exe")));
+        Assert.Equal(toolTime, File.GetLastWriteTimeUtc(PathOf(FastResources.Executable)));
+        Assert.Equal(1, patches);
+
+        feed.Requests.Clear();
+        writeTime = File.GetLastWriteTimeUtc(PathOf(loader));
+        game.Write(RuntimeInstallation.Bootstrap, [84]);
+        feed.Publish(player: "player", tool: "tool update");
+        await Prepare(updates: true);
+        Assert.EndsWith("/SCPSL.Modding.Minimal.win-x64.zip", Assert.Single(feed.Requests.Where(url => url.EndsWith(".zip"))));
+        Assert.Equal("tool update", File.ReadAllText(PathOf(FastResources.Executable)));
+        Assert.Equal(writeTime, File.GetLastWriteTimeUtc(PathOf(loader)));
+        Assert.Equal(new byte[] { 84 }, File.ReadAllBytes(PathOf(RuntimeInstallation.Bootstrap)));
+        Assert.Equal(1, patches);
+
+        // Interrupt a repair after the ownership marker is written. Both releases must stay pinned.
         game.Write(loader, [77]);
-        feed.Tag = "new-player";
+        interrupt = true;
+        await Assert.ThrowsAsync<IOException>(() => Prepare());
+        interrupt = false;
+        var pending = RuntimeRelease.ReadPending(PathOf(PersistentInstallation.PendingRuntimePath));
+        Assert.Equal(PersistentTools.Hash(feed.Payload!), pending.Modding.ArchiveSha256);
+        Assert.Equal(PersistentTools.Hash(feed.LoaderPayload!), pending.MelonLoader.ArchiveSha256);
         feed.Publish("other player", "future loader");
         feed.Requests.Clear();
         await Prepare(updates: true);
-        Assert.DoesNotContain(feed.Requests, path => path.Contains("SCPSL.Modding/"));
+        Assert.DoesNotContain(feed.Requests, path => path.Contains("SCPSL.Modding/") || path.Contains("/MelonLoader/"));
         Assert.False(File.Exists(PathOf(PersistentInstallation.PendingRuntimePath)));
-        Assert.Equal("new loader", File.ReadAllText(PathOf(loader)));
+        Assert.Equal("loader hotfix", File.ReadAllText(PathOf(loader)));
+        Assert.Equal("tool update", File.ReadAllText(PathOf(FastResources.Executable)));
         Assert.Equal(1, patches);
 
         await Prepare(updates: true);
@@ -129,6 +169,9 @@ public sealed class PersistentGameTests
         backup.VerifyLaunch(_ => { });
         Assert.False(File.Exists(PathOf(winHttp)));
         Assert.True(backup.Restore(_ => false));
+        await new FastResources(game.Root, _ => { }).UninstallAsync(default);
+        Assert.Equal(new RuntimeStatus(true, false), RuntimeInstallation.CheckPersistentRuntime(game.Root,
+            PersistentTools.Hash(feed.LoaderPayload!), PersistentTools.Hash(feed.Payload!)));
         foreach (var (path, bytes) in game.Originals) Assert.Equal(bytes, File.ReadAllBytes(PathOf(path)));
         Assert.Equal(new byte[] { 12 }, File.ReadAllBytes(PathOf(interop)));
         Assert.Equal(new byte[] { 13 }, File.ReadAllBytes(PathOf(RuntimeInstallation.GeneratorConfig)));
@@ -229,7 +272,7 @@ public sealed class PersistentGameTests
     }
 
     [Fact]
-    public async Task RefreshUnpatchesBeforeComparisonAndDoesNotPromoteTheRetainedPlayerOnRelaunch()
+    public async Task RefreshReplacesThePatchedFilesDirectlyAndDoesNotPromoteTheRetainedPlayerOnRelaunch()
     {
         using var game = new TestGame();
         using var source = new TestGame();
@@ -245,7 +288,8 @@ public sealed class PersistentGameTests
         {
             int count = await GameInstallCopy.RefreshAsync(Path.Combine(source.Root, "SCPSL.exe"), game.Root,
                 new Progress<GameCopyProgress>(), default);
-            Assert.Equal(1, count);
+            // The copy itself restores the assembly, metadata, bundle and missing SL-AC.
+            Assert.Equal(4, count);
             Assert.Equal(custom, FileOps.Hash(player));
             Assert.Equal(original, FileOps.Hash(Path.Combine(game.Root, ".modlaunch/backup/SCPSL.exe")));
         }
@@ -264,6 +308,34 @@ public sealed class PersistentGameTests
         Assert.True(backup.Restore(_ => false));
         Assert.Equal(original, FileOps.Hash(player));
         Assert.Equal(new byte[] { 12, 34, 56 }, File.ReadAllBytes(Path.Combine(game.Root, Assembly)));
+    }
+
+    [Theory]
+    [InlineData(FastResources.Receipt)]
+    [InlineData(".modlaunch/backup-state.json")]
+    public async Task CopyRollsBackIfTheReceiptOrPatchStateCannotBeRetired(string locked)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var game = new TestGame();
+        using var source = new TestGame();
+        var backup = new GameFileBackup(game.Root);
+        await backup.PatchAsync(true, Tools, path => ApplyPatch(game, path));
+        const string audio = "SCPSL_Data/resources.assets";
+        game.Write(audio, [11]);
+        source.Write(audio, [22]);
+        game.Write(FastResources.Receipt, [33]);
+        string before = FileOps.Hash(Path.Combine(game.Root, Assembly));
+        using (File.Open(Path.Combine(game.Root, locked), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var error = await Record.ExceptionAsync(() => GameInstallCopy.RefreshAsync(Path.Combine(source.Root, "SCPSL.exe"),
+                game.Root, new Progress<GameCopyProgress>(), default));
+            Assert.True(error is IOException or UnauthorizedAccessException);
+        }
+        Assert.Equal(before, FileOps.Hash(Path.Combine(game.Root, Assembly)));
+        Assert.Equal(new byte[] { 11 }, File.ReadAllBytes(Path.Combine(game.Root, audio)));
+        Assert.Equal(new byte[] { 33 }, File.ReadAllBytes(Path.Combine(game.Root, FastResources.Receipt)));
+        Assert.True(LauncherInspection.InspectInstallation(game.Root).IsPatched);
+        Assert.Empty(Directory.GetDirectories(game.Root, ".modlaunch-copy-*"));
     }
 
     [Fact]
@@ -418,6 +490,52 @@ public sealed class PersistentGameTests
 
         Assert.Equal(game.Originals[Assembly], File.ReadAllBytes(Path.Combine(game.Root, ".modlaunch/backup", Assembly)));
         Assert.False(Directory.Exists(Path.Combine(game.Root, ".modlaunch/backup-history")));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LaunchUsesTheVerifiedStandaloneBaseAndRetainsAnOlderBackup(bool earlierBackup)
+    {
+        using var game = NewRecordGame();
+        var backup = new GameFileBackup(game.Root);
+        if (earlierBackup) backup.Create();
+        var (original, patched) = PatchRecordFixture.Standalone();
+        game.Write(Assembly, patched);
+        var applied = await backup.PatchAsync(true, StampedTools, (receipt, _) =>
+        {
+            Assert.Equal(original, File.ReadAllBytes(Path.Combine(game.Root, Assembly)));
+            return ApplyStampedPatch(game, receipt, StampedTools);
+        });
+        Assert.Equal(original, File.ReadAllBytes(Path.Combine(game.Root, ".modlaunch", "backup", Assembly)));
+        if (earlierBackup)
+            Assert.Equal(game.Originals[Assembly], File.ReadAllBytes(Path.Combine(game.Root, ".modlaunch",
+                "backup-history", applied.Attempt, Assembly)));
+        Assert.True(backup.Restore(_ => false));
+        Assert.Equal(original, File.ReadAllBytes(Path.Combine(game.Root, Assembly)));
+    }
+
+    [Fact]
+    public async Task LaunchKeepsAnIdenticalPlayerWhenNoOtherOriginalWasRetained()
+    {
+        using var game = NewRecordGame();
+        using var source = NewRecordGame();
+        byte[] player = ModdingFeed.Player("previous");
+        game.Write("SCPSL.exe", player);
+        string executable = Path.Combine(source.Root, "SCPSL.exe");
+        await GameInstallCopy.RefreshAsync(executable, game.Root, new Progress<GameCopyProgress>(), default);
+        GameCopySource.Remember(game.Root, executable);
+        Assert.Equal(player, File.ReadAllBytes(Path.Combine(game.Root, "SCPSL.exe")));
+        var backup = new GameFileBackup(game.Root);
+        var selected = StampedTools.WithPlayer(PersistentTools.Hash(player));
+        await backup.PatchAsync(true, selected, (receipt, _) =>
+        {
+            Assert.Equal(player, File.ReadAllBytes(Path.Combine(game.Root, "SCPSL.exe")));
+            return ApplyPatch(game, receipt, selected: selected, player: player);
+        });
+        Assert.Equal(player, File.ReadAllBytes(Path.Combine(game.Root, "SCPSL.exe")));
+        Assert.True(backup.Restore(_ => false));
+        Assert.Equal(player, File.ReadAllBytes(Path.Combine(game.Root, "SCPSL.exe")));
     }
 
     [Theory]

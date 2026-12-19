@@ -16,13 +16,7 @@
   <ItemGroup>
     <EmbeddedResource Include="Assets/modlaunch.ico" LogicalName="SCPSL.ModLaunch.Icon.ico" />
     <ProjectReference Include="../SCPSL.ModLaunch.Core/SCPSL.ModLaunch.Core.csproj" />
-    <EmbeddedResource Include="$(AdapterBundlePath)" LogicalName="adapter-bundled.zip" Condition="'$(AdapterBundlePath)' != '' and Exists('$(AdapterBundlePath)')" />
-    <EmbeddedResource Include="$(ModPatchBundlePath)" LogicalName="SCPSL.ModPatch.dotnet6.0.zip" Condition="'$(ModPatchBundlePath)' != '' and Exists('$(ModPatchBundlePath)')" />
-    <EmbeddedResource Include="$(ModdingArchivePath)" LogicalName="SCPSL.Modding.win-x64.zip" Condition="Exists('$(ModdingArchivePath)')" />
-    <EmbeddedResource Include="$(ModdingArchivePath).sha256" LogicalName="SCPSL.Modding.win-x64.zip.sha256" Condition="Exists('$(ModdingArchivePath).sha256')" />
+    <ProjectReference Include="../SCPSL.ModLaunch.ModPatch.Headless/SCPSL.ModLaunch.ModPatch.Headless.csproj"
+                      AdditionalProperties="ModLaunchWorker=true" />
   </ItemGroup>
-  <Target Name="RequireToolsForPublish" BeforeTargets="PrepareForPublish">
-    <Error Condition="!Exists('$(ModdingArchivePath)') or !Exists('$(ModdingArchivePath).sha256')" Text="Publish through scripts/package.ps1 with the SCPSL.Modding distribution." />
-    <Error Condition="!Exists('$(AdapterBundlePath)') or !Exists('$(ModPatchBundlePath)')" Text="Publish through scripts/package.ps1 with the headless companion and ModPatch packages." />
-  </Target>
 </Project>

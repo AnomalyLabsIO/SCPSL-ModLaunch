@@ -19,6 +19,8 @@ internal static class Program
         try
         {
             NativeSystemLibraries.Initialize();
+            if (args.FirstOrDefault() == PersistentInstallation.WorkerArgument)
+                return ModPatch.Headless.Program.RunPatchLiveAsync(args).GetAwaiter().GetResult();
             bool gui = LauncherEntryPoint.ResolveMode(args) == LauncherMode.Gui;
             string executable = ExecutablePath();
             // The GUI already checked this exact installation. Consume the handoff before starting any children.
@@ -110,12 +112,16 @@ internal static class Program
                 var launcherVersion = Assembly.GetExecutingAssembly().GetName().Version!;
                 Log($"SCPSL-ModLaunch {launcherVersion.ToString(launcherVersion.Revision > 0 ? 4 : 3)}");
                 var resources = new FastResources(root, Log);
+                using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+                http.DefaultRequestHeaders.UserAgent.ParseAdd("SCPSL-ModLaunch/" + launcherVersion.ToString(3));
+                http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+                var tools = new PersistentTools(cache, http, Log);
                 if (arguments.ManualRestore)
                 {
                     bool restored = backup.Restore(paths => Confirm("Restore game files",
                         "Restore the retained originals over these changed or missing files?\n\n" + string.Join("\n", paths),
                         "RESTORE", fromGui, interactiveConsole));
-                    if (restored) await resources.UninstallAsync(cancellation.Token);
+                    if (restored) await resources.UninstallAsync(cancellation.Token, tools);
                     Log(restored ? "Original files restored and verified." : "Restore cancelled.");
                     return restored ? 0 : 1;
                 }
@@ -128,11 +134,7 @@ internal static class Program
 
                 var settings = ModLaunchSettings.Load(root);
                 bool checkForUpdates = arguments.CheckForUpdates ?? settings.CheckForUpdates;
-                using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
-                http.DefaultRequestHeaders.UserAgent.ParseAdd("SCPSL-ModLaunch/" + launcherVersion.ToString(3));
-                http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
-                var tools = new PersistentTools(cache, http, Embedded, Log);
-                var installation = new PersistentInstallation(root, tools, Embedded, Log);
+                var installation = new PersistentInstallation(root, tools, executable, Log);
                 await installation.PrepareAsync(arguments.Patch, createBackup: !arguments.Patch || arguments.ManualBackup,
                     checkForUpdates, conflict => Confirm("ModPatch update conflict",
                         "Replace these locally changed tools with the upstream versions?\n\n" + conflict,
@@ -202,7 +204,6 @@ internal static class Program
     private static string ExecutablePath() => Environment.ProcessPath ?? throw new IOException("Cannot locate SCPSL-ModLaunch.exe.");
     private static bool DialogsEnabled => OperatingSystem.IsWindows() && Environment.UserInteractive &&
         Environment.GetEnvironmentVariable("MODLAUNCH_NO_DIALOG") != "1";
-    private static Stream? Embedded(string name) => Assembly.GetExecutingAssembly().GetManifestResourceStream(name);
 
     private static void Log(string message)
     {

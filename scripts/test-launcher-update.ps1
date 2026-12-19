@@ -31,11 +31,13 @@ function New-Fixture([string]$Name) {
     # A framework-dependent developer build also needs its adjacent managed files.
     $buildDir = Split-Path $launcher
     foreach ($name in @('SCPSL-ModLaunch.dll', 'SCPSL-ModLaunch.deps.json', 'SCPSL-ModLaunch.runtimeconfig.json',
-            'SCPSL.ModLaunch.Core.dll', 'Tomlet.dll')) {
+            'SCPSL.ModLaunch.Core.dll', 'SCPSL-ModLaunch.ModPatch.Headless.dll', 'Tomlet.dll')) {
         $path = Join-Path $buildDir $name
         if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination $root }
     }
-    foreach ($relative in @('SCPSL.exe', 'GameAssembly.dll', 'SCPSL_Data/globalgamemanagers', 'SCPSL_Data/il2cpp_data/Metadata/global-metadata.dat')) {
+    # Backup inspects the PE resource directory. Use an unstamped Windows image for this fixture.
+    Copy-Item -LiteralPath $launcher -Destination (Join-Path $root 'GameAssembly.dll')
+    foreach ($relative in @('SCPSL.exe', 'SCPSL_Data/globalgamemanagers', 'SCPSL_Data/il2cpp_data/Metadata/global-metadata.dat')) {
         $path = Join-Path $root $relative
         [IO.Directory]::CreateDirectory((Split-Path $path)) | Out-Null
         [IO.File]::WriteAllText($path, "original fixture $relative")

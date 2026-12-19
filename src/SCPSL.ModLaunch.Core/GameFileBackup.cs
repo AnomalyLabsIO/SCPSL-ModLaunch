@@ -30,7 +30,11 @@ public sealed class GameFileBackup(string root)
 
     internal (bool HasBackup, string PatchState, string? GameVersion) InspectPatch()
     {
-        if (!File.Exists(StatePath)) return (false, "No recorded patch", null);
+        if (!File.Exists(StatePath))
+        {
+            var standalone = StandalonePatch();
+            return standalone == null ? (false, "No recorded patch", null) : (false, "Patched", standalone.GameVersion);
+        }
         var state = ReadState();
         if (!state.Complete) return (false, "Backup incomplete", null);
         if (state.PendingPatch != null || state.Write != null || state.Refresh != null)
@@ -41,6 +45,10 @@ public sealed class GameFileBackup(string root)
             PatchPaths.All(path => live[path] != null && FileOps.HashEquals(live[path], state.Modded[path])) &&
             FileOps.HashEquals(ObserveOne(Live("UnityPlayer.dll")), patch.UnityHash))
             return (true, "Patched", patch.GameVersion);
+
+        if (state.Patch == null && !FileOps.HashEquals(live[GameAssembly], state.Hashes[GameAssembly]) &&
+            StandalonePatch() is { } record && FileOps.HashEquals(record.BaseDllSha256, state.Hashes[GameAssembly]))
+            return (true, "Patched", record.GameVersion);
 
         if (state.Patch == null && state.Modded.TryGetValue(ModdingPackage.Player, out var player) &&
             FileOps.HashEquals(live[ModdingPackage.Player], player))
@@ -59,14 +67,35 @@ public sealed class GameFileBackup(string root)
             VerifyPromotionInputs(state, promoting);
             return;
         }
+        RecoverMissingAssembly(state);
         foreach (var file in state.Refresh ?? []) CheckBackupReplacement(state, file.Key, file.Value);
         foreach (var file in state.Hashes.Where(file => state.Refresh?.ContainsKey(file.Key) != true))
             RequireHash(Original(file.Key), file.Value);
     }
 
-    public void Create() => Create(requireUnstamped: true);
+    private GameAssemblyPatchRecord? StandalonePatch()
+    {
+        string path = Live(GameAssembly);
+        if (!File.Exists(path)) return null;
+        try { return GameAssemblyPatchRecord.Read(path); }
+        catch (InvalidDataException ex) when (ex.InnerException is BadImageFormatException) { return null; }
+    }
 
-    private void Create(bool requireUnstamped)
+    private void RecoverMissingAssembly(State state)
+    {
+        string original = Original(GameAssembly);
+        if (File.Exists(original) || Directory.Exists(original) || state.Refresh != null ||
+            state.PendingPatch != null || state.Write != null) return;
+        string expected = state.Hashes[GameAssembly]!;
+        if (ArtifactCache.Matches(Live(GameAssembly), expected))
+            FileOps.CopyVerified(Live(GameAssembly), original, expected);
+        else if (StandalonePatch() is { } record && FileOps.HashEquals(record.BaseDllSha256, expected))
+            FileOps.WriteBytes(original, GameAssemblyRecovery.Recover(root, Live(GameAssembly), record));
+    }
+
+    public void Create() => Create(readRecord: true);
+
+    private void Create(bool readRecord)
     {
         EnsureIdle();
         var state = File.Exists(StatePath) ? ReadState() : null;
@@ -76,18 +105,25 @@ public sealed class GameFileBackup(string root)
             return;
         }
         var hashes = state?.Hashes ?? PatchPaths.ToDictionary(path => path, path => (string?)FileOps.Hash(Live(path)));
-        if (requireUnstamped)
+        var modded = state?.Modded ?? new Dictionary<string, string?>();
+        byte[]? recovered = null;
+        if (readRecord && GameAssemblyPatchRecord.Read(Live(GameAssembly)) is { } record)
         {
-            if (GameAssemblyPatchRecord.Read(Live(GameAssembly)) != null)
-                throw new InvalidDataException("GameAssembly.dll is already stamped by ModPatch. Verify the original game files in Steam before creating a backup.");
-            RequireHash(Live(GameAssembly), hashes[GameAssembly]);
+            if (state != null && !FileOps.HashEquals(hashes[GameAssembly], record.BaseDllSha256))
+                throw new InvalidDataException("The ModPatch record does not match the interrupted backup.");
+            if (state == null) modded[GameAssembly] = hashes[GameAssembly];
+            hashes[GameAssembly] = record.BaseDllSha256;
+            if (!File.Exists(Original(GameAssembly)))
+                recovered = GameAssemblyRecovery.Recover(root, Live(GameAssembly), record);
         }
+        RequireHash(Live(GameAssembly), modded.GetValueOrDefault(GameAssembly) ?? hashes[GameAssembly]);
+
         if (state == null)
         {
             foreach (string path in PatchPaths)
                 if (File.Exists(Original(path)) || Directory.Exists(Original(path)))
                     throw new IOException($"Unrecorded backup already occupies {Original(path)}.");
-            state = new State(1, false, hashes);
+            state = new State(1, false, hashes, modded);
             Save(state);
         }
 
@@ -95,6 +131,11 @@ public sealed class GameFileBackup(string root)
         {
             string original = Original(path);
             if (File.Exists(original)) RequireHash(original, state.Hashes[path]);
+            else if (path == GameAssembly && recovered != null)
+            {
+                FileOps.WriteBytes(original, recovered);
+                RequireHash(original, state.Hashes[path]);
+            }
             else FileOps.CopyVerified(Live(path), original, state.Hashes[path]!);
         }
         Save(state with { Complete = true });
@@ -110,16 +151,12 @@ public sealed class GameFileBackup(string root)
         string? playerSha256, Func<string, string, Task> patch)
     {
         EnsureIdle();
-        if (createBackup && !IsAvailable())
-        {
-            if (playerSha256 != null && FileOps.HashEquals(ObserveOne(Live(ModdingPackage.Player)), playerSha256))
-                throw new InvalidDataException("The custom SCPSL.exe is already installed without a backup. Restore the original game files first.");
-            Create(requireUnstamped: modPatchVersion != null);
-        }
+        if (createBackup && !IsAvailable()) Create(readRecord: modPatchVersion != null);
         var state = LoadComplete();
         state = FinishRefresh(state);
         state = FinishWrites(state);
         state = RecoverPatch(state);
+        RecoverMissingAssembly(state);
         VerifyOriginals(state);
         var live = Observe(PatchPaths);
         foreach (var file in live)
@@ -128,7 +165,18 @@ public sealed class GameFileBackup(string root)
         var record = modPatchVersion != null ? GameAssemblyPatchRecord.Read(Live(GameAssembly)) : null;
         RequireHash(Live(GameAssembly), live[GameAssembly]);
         if (record != null && !FileOps.HashEquals(record.BaseDllSha256, state.Hashes[GameAssembly]))
-            throw new InvalidDataException("The ModPatch record does not match the retained original GameAssembly.dll. Verify the original game files in Steam.");
+        {
+            // A standalone patch on a newer game needs its own base. Feed it through
+            // normal candidate promotion so the old backup survives a failed repatch.
+            var original = GameAssemblyRecovery.Recover(root, Live(GameAssembly), record);
+            EnsureIdle();
+            VerifyObservation(live);
+            CheckDestination(GameAssembly);
+            FileOps.WriteBytes(Live(GameAssembly), original);
+            RequireHash(Live(GameAssembly), record.BaseDllSha256);
+            live[GameAssembly] = record.BaseDllSha256;
+            record = null;
+        }
 
         string unity = FileOps.Hash(Live("UnityPlayer.dll"));
         if (state.Patch is { } current && current.Tools == tools && current.UnityHash == unity &&
@@ -216,27 +264,31 @@ public sealed class GameFileBackup(string root)
         RequireHash(history, hash);
     }
 
-    // A refresh only undoes our own changes. Already updated files will be compared with
-    // the selected install, and the player in this directory must stay in place.
-    internal void UnpatchForCopy()
+    // Copy has already replaced the game files. Keep the local player's identity so
+    // Launch cannot promote it to an original when it sees the updated game.
+    internal void RecordCleanCopy()
     {
-        EnsureIdle();
         if (!File.Exists(StatePath)) return;
-        var state = LoadComplete();
-        if (state.Write != null || state.PendingPatch != null || state.Refresh != null)
-            throw new IOException("Finish recovering this installation with Launch or --modlaunch-restore before copying game files.");
-        if (state.Patch == null) return;
-
-        VerifyOriginals(state);
-        var changes = Observe(state.Hashes.Keys).Where(file => file.Key != ModdingPackage.Player &&
-            !FileOps.HashEquals(file.Value, state.Hashes[file.Key]) &&
-            state.Modded.TryGetValue(file.Key, out var expected) && FileOps.HashEquals(file.Value, expected));
-        RestoreFiles(state, changes);
+        State state;
+        try { state = ReadState(); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException or UnauthorizedAccessException)
+        {
+            // A foreign or damaged journal must not block Copy or be overwritten.
+            return;
+        }
+        if (state.Patch == null || state.Write != null || state.Refresh != null) return;
+        var retained = new Dictionary<string, string?>();
+        if (state.Modded.TryGetValue(ModdingPackage.Player, out var player) && player != null &&
+            !FileOps.HashEquals(player, state.Hashes[ModdingPackage.Player]) &&
+            FileOps.HashEquals(player, ObserveOne(Live(ModdingPackage.Player))))
+            retained[ModdingPackage.Player] = player;
+        Save(state with { Patch = null, ModdedValues = retained });
     }
 
     public bool Restore(Func<IReadOnlyList<string>, bool> confirm)
     {
         EnsureIdle();
+        if (!File.Exists(StatePath) && StandalonePatch() != null) Create();
         var state = FinishRefresh(LoadComplete());
         // Explicit Restore can abandon an interrupted install or patch after preflight and confirmation.
         if (state.Write is { Kind: "restore" } restoring)
@@ -251,6 +303,7 @@ public sealed class GameFileBackup(string root)
         }
         if (state.PendingPatch is { VerifiedReceiptSha256: not null }) state = RecoverPatch(state);
 
+        RecoverMissingAssembly(state);
         VerifyOriginals(state);
         VerifyDisplacedProxies(state.Write);
         var live = Observe(state.Hashes.Keys);
@@ -265,17 +318,12 @@ public sealed class GameFileBackup(string root)
         EnsureIdle();
         VerifyOriginals(state);
         VerifyObservation(live);
-        RestoreFiles(state, changes);
-        return true;
-    }
-
-    private void RestoreFiles(State state, IEnumerable<KeyValuePair<string, string?>> changes)
-    {
         var before = changes.ToDictionary(file => file.Key, file => file.Value);
         var afterRestore = before.Keys.ToDictionary(path => path, path => state.Hashes[path]);
         FinishWrites(BeginWrites(state with { PendingPatch = null }, "restore", before, afterRestore,
             clearPendingMelonLoader: true));
         if (state.PendingPatch is { } abandoned) CleanupAttempt(abandoned);
+        return true;
     }
 
     // Resume old writes before inspecting Steam updates. An interrupted proxy install
@@ -602,15 +650,7 @@ public sealed class GameFileBackup(string root)
             }
             if (state.Hashes.TryGetValue(LegacyProxyPath, out var original) && original == null)
                 state.Hashes.Remove(LegacyProxyPath);
-            // Keep ownership of a player deliberately left in place by Copy. Otherwise
-            // the next Launch would promote the custom player to the original backup.
-            var retained = new Dictionary<string, string?>();
-            if (!write.After.ContainsKey(ModdingPackage.Player) &&
-                state.Modded.TryGetValue(ModdingPackage.Player, out var player) && player != null &&
-                !FileOps.HashEquals(player, state.Hashes[ModdingPackage.Player]) &&
-                FileOps.HashEquals(player, ObserveOne(Live(ModdingPackage.Player))))
-                retained[ModdingPackage.Player] = player;
-            state = state with { Patch = null, ModdedValues = retained };
+            state = state with { Patch = null, ModdedValues = [] };
         }
         if (write.Kind == "install-game")
             foreach (var file in write.After) state.Modded[file.Key] = file.Value;

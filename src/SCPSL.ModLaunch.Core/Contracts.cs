@@ -75,6 +75,11 @@ public sealed class PreparedSession
     public BundleVersionCorrection? BundleVersion { get; set; }
 }
 
+internal sealed record LauncherDistribution(bool Development)
+{
+    internal const string FileName = "distribution.json";
+}
+
 public sealed class ModLaunchSettings
 {
     public string MelonLoaderVersion { get; set; } = "0.7.3";
@@ -90,7 +95,13 @@ public sealed class ModLaunchSettings
     public static ModLaunchSettings Load(string root)
     {
         string path = FileOps.SafePath(root, ".modlaunch/settings.json");
-        return File.Exists(path) ? FileOps.ReadJson<ModLaunchSettings>(path) : new ModLaunchSettings();
+        if (File.Exists(path)) return FileOps.ReadJson<ModLaunchSettings>(path);
+        // Do not immediately replace local development builds with public snapshots.
+        string distribution = FileOps.SafePath(root, ".modlaunch/" + LauncherDistribution.FileName);
+        return new ModLaunchSettings
+        {
+            CheckForUpdates = !File.Exists(distribution) || !FileOps.ReadJson<LauncherDistribution>(distribution).Development
+        };
     }
 
     public void Save(string root) => FileOps.WriteJson(FileOps.SafePath(root, ".modlaunch/settings.json"), this);

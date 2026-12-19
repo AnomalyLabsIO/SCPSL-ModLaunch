@@ -50,7 +50,8 @@ internal static class ForkPatchEngine
             throw new InvalidDataException("The staged player changed before patching.");
         var originals = new[] { "SCPSL.exe", "GameAssembly.dll", "UnityPlayer.dll", "SCPSL_Data/il2cpp_data/Metadata/global-metadata.dat", GameFileContract.BundleVersionPath }
             .ToDictionary(path => path, path => FileOps.Hash(FileOps.SafePath(stage, path)), StringComparer.OrdinalIgnoreCase);
-        if (launcherHash.Equals(originals["SCPSL.exe"], StringComparison.OrdinalIgnoreCase))
+        bool samePlayer = FileOps.HashEquals(launcherHash, originals["SCPSL.exe"]);
+        if (live == null && samePlayer)
             throw new InvalidDataException("SCPSL.exe already matches the clean launcher. Verify original game files in Steam before preparation.");
         if (live != null && !FileOps.HashEquals(FileOps.Hash(live.OriginalMetadata), originals[SessionTransaction.RuntimeMetadataPath]))
             throw new InvalidDataException("The original metadata does not match the effective patch baseline.");
@@ -58,8 +59,13 @@ internal static class ForkPatchEngine
         if (File.Exists(reportPath)) File.Delete(reportPath);
         var runtime = HostRuntime.Resolve();
         Console.WriteLine($"Using {ModPatchBundle.Repository}, source {bundle.SourceSha256}, pattern resources {revision}.");
+        // Copy leaves the local player in place. ModPatch 3.2 added --patch-only.
+        // Earlier engines accept the same verified player and omit it from modifiedFiles.
+        string[] playerArgs = samePlayer && live != null &&
+            Version.TryParse(live.ModPatchVersion.Split('+')[0], out var version) && version >= new Version(3, 2, 0)
+            ? ["--patch-only"] : ["--clean-launcher", launcher];
         await ToolRunner.RunAsync(executable,
-            ["patch", "--game-dir", stage, "--patch-info", manifestPath, "--clean-launcher", launcher,
+            ["patch", "--game-dir", stage, "--patch-info", manifestPath, .. playerArgs,
              "--metadata-mode", "preserve", "--bundle-version-mode", live != null ? "preserve" : "correct", "--result", reportPath], stage, runtime.DotnetRoot,
             Console.WriteLine, TimeSpan.FromMinutes(10), CancellationToken.None);
         using var report = JsonDocument.Parse(File.ReadAllBytes(reportPath));
@@ -177,7 +183,8 @@ internal static class ForkPatchEngine
                 throw new InvalidDataException($"ModPatch reported an unexpected or unverified file change: {relative}.");
             verified[relative] = file.GetProperty("afterSha256").GetString()!;
         }
-        if (!changed.Contains("SCPSL.exe") || !changed.Contains("GameAssembly.dll") ||
+        bool replacePlayer = !preserveBundle || !FileOps.HashEquals(originals["SCPSL.exe"], launcherHash);
+        if (changed.Contains("SCPSL.exe") != replacePlayer || !changed.Contains("GameAssembly.dll") ||
             changed.Contains(GameFileContract.BundleVersionPath) != (bundleVersion?.Status == "applied") ||
             !FileOps.Hash(Path.Combine(stage, "SCPSL.exe")).Equals(launcherHash, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("ModPatch did not produce all expected game outputs.");

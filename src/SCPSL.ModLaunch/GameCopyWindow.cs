@@ -81,9 +81,9 @@ internal sealed class GameCopyWindow : Form
                 status.Text = "Checking game files…";
                 bar.Visible = true;
                 var progress = new Progress<GameCopyProgress>(UpdateProgress);
-                int modified = await Task.Run(async () => refresh
+                int modified = refresh
                     ? await GameInstallCopy.RefreshAsync(source, destination, progress, cancellation.Token)
-                    : GameInstallCopy.Copy(source, destination, progress, cancellation.Token));
+                    : await Task.Run(() => GameInstallCopy.Copy(source, destination, progress, cancellation.Token));
                 copying = false;
                 cancel.Enabled = false;
                 status.Text = "Copy complete";

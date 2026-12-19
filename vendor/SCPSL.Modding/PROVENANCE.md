@@ -1,7 +1,7 @@
-# SCPSL.Modding distribution
+# Runtime distribution
 
-The launcher embeds `SCPSL.Modding.win-x64.zip` and its matching `.sha256` sidecar from the local [SCPSL.Modding](https://github.com/AnomalyLabsIO/SCPSL.Modding) build. This snapshot came from a working tree with unpublished changes. Its checksum identifies the actual ZIP. The player, FastResources tool and [MelonLoader fork](https://github.com/AnomalyLabsIO/MelonLoader/tree/Standalone) travel together. The loader license and notice are in `MelonLoader/Documentation/` inside the ZIP.
+Both the offline ZIP and online setup install two independent packages under `.modlaunch/tools`.
 
-For a new bundled build, replace both files in this directory with the output of SCPSL.Modding's `package.ps1`. ModLaunch packaging verifies the sidecar before embedding the files. No sibling checkout is required.
+[SCPSL.Modding snapshot-latest](https://github.com/AnomalyLabsIO/SCPSL.Modding/releases/tag/snapshot-latest) supplies `SCPSL.Modding.Minimal.win-x64.zip` for the player and FastResources. [MelonLoader standalone-latest](https://github.com/AnomalyLabsIO/MelonLoader/releases/tag/standalone-latest) supplies `MelonLoader.win-x64.zip`. ModLaunch installs the Windows IL2CPP files selected by SCPSL.Modding's packaging script, including the loader license and notice.
 
-For online updates, attach the ZIP and sidecar with these same filenames to a stable GitHub release in `AnomalyLabsIO/SCPSL.Modding`. ModLaunch checks the latest release when updates are enabled. It verifies the release asset digest or checksum and requires agreement when both are supplied.
+ModLaunch tracks each ZIP by SHA-256, verifies new downloads against the release asset digest or checksum, and requires agreement when both are supplied. Local builds prefer the corresponding development archives from the sibling projects. The extracted files and their hash inventories work offline. Older installations can also reuse a previously verified Full ZIP. The Full archive kept in this repository is a compatibility test fixture.

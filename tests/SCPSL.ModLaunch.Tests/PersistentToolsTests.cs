@@ -18,6 +18,67 @@ public sealed class PersistentToolsTests
     private const string SupersededSource = "EF82117A8FE1676E0FBB243A8096409F67253E0A617EE9E0EB58A1FF1A98EA1D";
 
     [Fact]
+    public async Task StandaloneLauncherDownloadsTheCompatibilityPackageOnceAndCanRepairItOffline()
+    {
+        using var game = new TestGame();
+        byte[] remote = EnginePackage(New, "public engine", Definition("release"));
+        string digest = PersistentTools.Hash(remote);
+        using var transport = new Transport(uri =>
+        {
+            if (uri.AbsolutePath.EndsWith("/releases/latest")) return Json(Release("v4.0.0", digest));
+            if (uri.AbsolutePath.EndsWith("/commits")) return Json(new[] { new { sha = New } });
+            if (uri.AbsolutePath.EndsWith("/releases/download/v4.0.0/" + Archive))
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(remote) };
+            throw new InvalidOperationException(uri.ToString());
+        });
+        using var http = new HttpClient(transport);
+        var tools = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), http, null, _ => { }, _ => ProductVersion);
+        var error = await Assert.ThrowsAsync<IOException>(() => tools.ResolvePatchAsync(false, _ => false, default));
+        Assert.Contains("SCPSL-ModLaunch ZIP", error.Message);
+        Assert.Empty(transport.Requests);
+        var selected = await tools.ResolvePatchAsync(true, _ => false, default);
+        Assert.Single(transport.Requests.Where(uri => uri.AbsolutePath.EndsWith(Archive)));
+        Assert.Single(transport.Requests.Where(uri => uri.AbsolutePath.EndsWith("/releases/latest")));
+        Assert.Equal(New, selected.DefinitionRevision);
+        Assert.Equal(Definition("release"), File.ReadAllText(Path.Combine(selected.Directory, ModPatchBundle.Manifest)));
+        string executable = Path.Combine(selected.Directory, ModPatchBundle.Executable);
+        Assert.Equal("public engine", File.ReadAllText(executable));
+        transport.Requests.Clear();
+        File.Delete(executable);
+        Assert.Equal(selected, await tools.ResolvePatchAsync(false, _ => false, default));
+        Assert.Equal("public engine", File.ReadAllText(executable));
+        Assert.Empty(transport.Requests);
+    }
+
+    [Theory]
+    [InlineData("invalid-digest")]
+    [InlineData("wrong-sidecar")]
+    [InlineData("invalid-inventory")]
+    public async Task InvalidFirstDownloadNeverPublishesAnEngine(string defect)
+    {
+        using var game = new TestGame();
+        byte[] remote = EnginePackage(New, "engine", Definition("release"), validInventory: defect != "invalid-inventory");
+        string digest = defect == "invalid-digest" ? new string('a', 64) : PersistentTools.Hash(remote);
+        using var transport = new Transport(uri =>
+        {
+            if (uri.AbsolutePath.EndsWith("/releases/latest")) return Json(new
+            {
+                tag_name = "v4.0.0", prerelease = false, draft = false,
+                assets = new object[] { new { name = Archive, digest = "sha256:" + digest }, new { name = Archive + ".sha256" } }
+            });
+            if (uri.AbsolutePath.EndsWith(".sha256"))
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
+                    (defect == "wrong-sidecar" ? new string('b', 64) : digest) + "  " + Archive) };
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(remote) };
+        });
+        using var http = new HttpClient(transport);
+        var tools = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), http, null, _ => { }, _ => ProductVersion);
+        var failure = await Record.ExceptionAsync(() => tools.ResolvePatchAsync(true, _ => false, default));
+        Assert.True(failure is IOException or InvalidDataException);
+        Assert.False(Directory.Exists(Path.Combine(game.Root, ".modlaunch/tools/ModPatch")));
+    }
+
+    [Fact]
     public async Task UpdatesOffKeepsTheVerifiedEngineAndHashesTheExactLocalDefinitionBytes()
     {
         using var game = new TestGame();

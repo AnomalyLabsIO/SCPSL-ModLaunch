@@ -62,7 +62,7 @@ internal static class Program
         }
     }
 
-    private static async Task<int> RunPatchLiveAsync(string[] args)
+    internal static async Task<int> RunPatchLiveAsync(string[] args)
     {
         try
         {
