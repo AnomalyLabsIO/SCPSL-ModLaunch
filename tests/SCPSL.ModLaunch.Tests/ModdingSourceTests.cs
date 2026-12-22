@@ -294,7 +294,7 @@ internal sealed class ModdingFeed : HttpMessageHandler
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = body });
     }
 
-    internal static byte[] Archive(string? player, string? loader, string? defect = null, string tool = "runtime")
+    internal static byte[] Archive(string? player, string? loader, string? defect = null, string tool = "runtime", byte[]? layer = null)
     {
         var files = new List<(string name, string content)>();
         if (player != null) files.AddRange([(ModdingPackage.Player, player), (FastResources.Executable, tool)]);
@@ -329,16 +329,17 @@ internal sealed class ModdingFeed : HttpMessageHandler
             case "traversal": files.Add(("MelonLoader/../outside", "unexpected")); break;
             case "duplicate": files.Add((files[0].name.ToUpperInvariant(), "other")); break;
         }
-        return Zip(files, defect == "invalid-player");
+        return Zip(files, defect == "invalid-player", layer);
     }
 
-    private static byte[] Zip(IEnumerable<(string name, string content)> files, bool invalidPlayer = false)
+    internal static byte[] Zip(IEnumerable<(string name, string content)> files, bool invalidPlayer = false, byte[]? layer = null)
     {
         using var buffer = new MemoryStream();
         using (var zip = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
             foreach (var (name, content) in files)
                 using (var entry = zip.CreateEntry(name).Open())
-                    entry.Write(name == ModdingPackage.Player && !invalidPlayer && content.Length > 0 ? Player(content) : Encoding.UTF8.GetBytes(content));
+                    entry.Write(name == RuntimeInstallation.CompatibilityLayer && layer != null ? layer :
+                        name == ModdingPackage.Player && !invalidPlayer && content.Length > 0 ? Player(content) : Encoding.UTF8.GetBytes(content));
         return buffer.ToArray();
     }
 }

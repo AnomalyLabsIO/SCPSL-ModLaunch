@@ -67,7 +67,7 @@ internal static class Program
         try
         {
             string[] keys = ["--game-dir", "--tool-dir", "--patch-revision", "--clean-launcher", "--clean-launcher-sha256", "--result", "--modpatch-version",
-                "--patch-info-sha256", "--original-metadata"];
+                "--patch-info-sha256", "--original-metadata", "--loader-mode"];
             var options = ParseOptions(args, keys);
             string root = Path.GetFullPath(Required(options, "--game-dir"));
             string player = Path.GetFullPath(Required(options, "--clean-launcher"));
@@ -87,8 +87,14 @@ internal static class Program
             if (!originalRelative.Replace('\\', '/').StartsWith(".modlaunch/", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("The original metadata must be inside the ModLaunch backup workspace.");
             RequireRegularFile(root, originalRelative);
+            var mode = Required(options, "--loader-mode") switch
+            {
+                nameof(LoaderMode.Standalone) => LoaderMode.Standalone,
+                nameof(LoaderMode.Upstream) => LoaderMode.Upstream,
+                _ => throw new ArgumentException("Unknown loader mode.")
+            };
             var live = new ForkPatchEngine.LivePatch(tools, receipt, Required(options, "--modpatch-version"),
-                Required(options, "--patch-info-sha256"), originalMetadata, player, Required(options, "--clean-launcher-sha256"));
+                Required(options, "--patch-info-sha256"), originalMetadata, player, Required(options, "--clean-launcher-sha256"), mode);
             var game = await ForkPatchEngine.PrepareAsync(root, FileOps.SafePath(tools, ModPatchBundle.Manifest),
                 Required(options, "--patch-revision"), live);
             FileOps.WriteJson(receipt, new PatchResult

@@ -6,7 +6,14 @@ using Tomlet.Models;
 namespace SCPSL.ModLaunch.Core;
 
 public sealed record LaunchArguments(string[] GameArguments, bool ManualBackup = false,
-    bool Patch = false, bool ManualRestore = false, bool? CheckForUpdates = null, bool? EnableFastResources = null);
+    bool Patch = false, bool ManualRestore = false, bool? CheckForUpdates = null, bool? EnableFastResources = null,
+    LoaderMode? Loader = null)
+{
+    public UpdatePolicy Updates => CheckForUpdates switch
+    {
+        true => UpdatePolicy.Update, false => UpdatePolicy.Offline, null => UpdatePolicy.Repair
+    };
+}
 
 public enum LauncherMode { Gui, Cli }
 
@@ -24,13 +31,14 @@ public static class LauncherEntryPoint
     }
 }
 
-public enum GuiLaunchAction { Launch, Patch, Restore }
+public enum GuiLaunchAction { Launch, UpdateAndLaunch, Patch, Restore }
 
 public static class GuiLaunchActions
 {
     public static string[] ArgumentsFor(GuiLaunchAction action) => action switch
     {
         GuiLaunchAction.Launch => ["--modlaunch-cli"],
+        GuiLaunchAction.UpdateAndLaunch => ["--modlaunch-cli", "--modlaunch-check-updates"],
         GuiLaunchAction.Patch => ["--modlaunch-backup", "--modlaunch-patch"],
         GuiLaunchAction.Restore => ["--modlaunch-restore"],
         _ => throw new ArgumentOutOfRangeException(nameof(action), action, "Unknown launcher action.")
@@ -46,6 +54,7 @@ public static class GameArguments
         bool launcherModeOptions = true;
         bool backup = false, patch = false, restore = false;
         bool? checkForUpdates = null, fastResources = null;
+        LoaderMode? loader = null;
         foreach (string arg in args)
         {
             if (arg == "--") launcherModeOptions = false;
@@ -60,6 +69,16 @@ public static class GameArguments
                 case "--modlaunch-backup": backup = true; break;
                 case "--modlaunch-patch": patch = true; break;
                 case "--modlaunch-restore": restore = true; break;
+                case string option when option.StartsWith("--modlaunch-loader=", StringComparison.Ordinal):
+                    LoaderMode mode = option switch
+                    {
+                        "--modlaunch-loader=standalone" => LoaderMode.Standalone,
+                        "--modlaunch-loader=upstream" => LoaderMode.Upstream,
+                        _ => throw new ArgumentException("Use --modlaunch-loader=standalone or --modlaunch-loader=upstream.")
+                    };
+                    if (loader.HasValue && loader != mode) throw new ArgumentException("Conflicting loader options.");
+                    loader = mode;
+                    break;
                 case "--modlaunch-fast-resources" or "--modlaunch-no-fast-resources":
                     bool apply = arg == "--modlaunch-fast-resources";
                     if (fastResources.HasValue && fastResources != apply)
@@ -84,7 +103,9 @@ public static class GameArguments
             throw new ArgumentException("Backup and Patch do not accept game arguments.");
         if ((backup || patch || restore) && fastResources.HasValue)
             throw new ArgumentException("FastResources options apply to Launch only.");
-        return new LaunchArguments(forwarded.ToArray(), backup, patch, restore, checkForUpdates, fastResources);
+        if (loader.HasValue && (restore || backup && !patch))
+            throw new ArgumentException("Loader selection applies to Launch or Patch only.");
+        return new LaunchArguments(forwarded.ToArray(), backup, patch, restore, checkForUpdates, fastResources, loader);
     }
 
     public static ProcessStartInfo StartInfo(string gameDirectory, string dotnetRoot, IEnumerable<string> args, bool preloadWind = false)

@@ -666,6 +666,39 @@ public sealed class ForkPatchEngineTests
             Task.FromResult(respond(request.RequestUri!));
     }
 
+    [Theory]
+    [InlineData("corrected")]
+    [InlineData("already-correct")]
+    [InlineData("unreported")]
+    [InlineData("other-byte")]
+    [InlineData("wrong-mode")]
+    public void UpstreamVerifiesEachMetadataWriteAgainstOriginalAndReport(string scenario)
+    {
+        using var fixture = new ReportFixture();
+        const string metadata = SessionTransaction.RuntimeMetadataPath;
+        string path = FileOps.SafePath(fixture.Game.Root, metadata);
+        string original = FileOps.SafePath(fixture.Game.Root, "original.dat");
+        byte[] bytes = File.ReadAllBytes(path);
+        if (scenario == "already-correct") System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(4), 31);
+        File.WriteAllBytes(original, bytes);
+        fixture.Originals[metadata] = FileOps.Hash(original);
+        fixture.Report["metadataMode"] = scenario == "wrong-mode" ? "preserve" : "write";
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(4), 31);
+        if (scenario == "other-byte") bytes[^1] ^= 1;
+        File.WriteAllBytes(path, bytes);
+        if (scenario is not ("already-correct" or "unreported"))
+            fixture.Report["modifiedFiles"]!.AsArray().Add(new JsonObject
+            {
+                ["path"] = path, ["beforeSha256"] = fixture.Originals[metadata], ["afterSha256"] = FileOps.Hash(path)
+            });
+        using var report = JsonDocument.Parse(fixture.Report.ToJsonString());
+        using var manifest = JsonDocument.Parse(Manifest);
+        ForkPatchEngine.Prepared Validate() => ForkPatchEngine.ValidateResult(report.RootElement, manifest.RootElement,
+            fixture.Game.Root, "6000.0.43f1", fixture.LauncherHash, fixture.Originals, originalMetadata: original);
+        if (scenario is "corrected" or "already-correct") Assert.Equal(31, Validate().MetadataVersion);
+        else Assert.Throws<InvalidDataException>(Validate);
+    }
+
     private sealed class ReportFixture : IDisposable
     {
         internal TestGame Game { get; } = new();

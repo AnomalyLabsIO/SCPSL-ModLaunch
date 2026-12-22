@@ -9,19 +9,30 @@ Modded clients disable central authentication and the external anti-cheat. Patch
 1. Install the Windows x64 .NET 6 Desktop Runtime, version 6.0.36 or later in the 6.0 series.
 2. From [Releases](https://github.com/AnomalyLabsIO/SCPSL-ModLaunch/releases), save `SCPSL-ModLaunch.exe` in an empty folder outside Steam for online setup, or extract the entire `SCPSL-ModLaunch-win-x64.zip` there for offline setup. Keep the `.modlaunch` folder beside the EXE.
 3. Run the launcher and choose your game's `SCPSL.exe`. ModLaunch checks the available space, copies the game into that folder and opens the launcher. If you already have a separate copy, put the launcher beside its `SCPSL.exe` and run it there.
-4. Click **Launch** to get started. For offline setup, turn off **Check for updates** first.
+4. Leave **New MelonLoader** checked and click **Launch** to get started.
 
 If you start ModLaunch in the live Steam game folder or a subfolder, choose **No** at the warning to exit without making changes. **Yes** continues in that location.
 
 > You can add SCPSL-ModLaunch.exe to your Steam library as a non-Steam game to start the game with mods from Steam.
 
-**Launch** keeps verified originals under `.modlaunch`, patches the game and installs the matching loader. The player loads `MelonLoader/net6/MelonLoader.Bootstrap.dll` directly. ModLaunch automatically moves the old `Plugins/SCPSL.ML.Bootstrap.dll` to `.modlaunch/runtime-history` and any game-root `winhttp.dll` to `.modlaunch/proxy-history`.
+**Launch** keeps verified originals under `.modlaunch`, patches the game and starts it with the selected loader. It reuses verified local packages and fetches missing components as needed. Pressing Enter also launches without requesting upgrades.
+
+**Update and launch** is the button beside Launch. On startup and when you change loaders, ModLaunch checks release metadata in the background without downloading packages. A spinning wheel means the check is running. A download arrow means an update, installation or repair is available. A warning means a check failed. A checkmark means everything is current. Hover over the button for details. Launch works independently of this check.
+
+Click the button to check again, update the selected components and start the game. ModPatch and its patch definitions are checked separately. A launcher update is staged before the game starts and installed after it exits.
+
+**New MelonLoader** selects the loader for this game copy. Changing it takes effect on the next launch.
+
+- **Checked** is the default. The [standalone loader](https://github.com/AnomalyLabsIO/MelonLoader/releases/tag/standalone-latest) and [SCPSL.Modding Minimal](https://github.com/AnomalyLabsIO/SCPSL.Modding/releases/tag/snapshot-latest) update independently. Minimal supplies the player and FastResources. The player loads `MelonLoader/net6/MelonLoader.Bootstrap.dll` directly.
+- **Unchecked** uses [upstream MelonLoader v0.7.5](https://github.com/LavaGang/MelonLoader/releases/tag/v0.7.5) with `winhttp.dll` and ModPatch’s matching clean Unity player for troubleshooting. ModLaunch installs only the SCP:SL compatibility layer from the standalone bundle alongside upstream. Update and launch checks both LavaGang’s stable releases and the standalone bundle for that layer. ModLaunch restores FastResources changes first and remembers your preference for switching back.
+
+Both loaders read `GameCore.Version` before checking plugins and mods. On upstream the layer only sets the game version. The startup banner may still say `UNKNOWN` or show an older version. Check the later `GameCore.Version` line in `MelonLoader/Latest.log` for the value used by mod compatibility checks.
+
+ModLaunch removes the other loader’s entry point before activation and keeps displaced files in `.modlaunch/runtime-history` or `.modlaunch/proxy-history`. Switching can trigger interop assembly regeneration.
 
 **Copy game files...** updates or repairs an existing copy directly from a clean install, even if Launch or Unpatch fails. The picker starts in the last folder you copied from, or in the Steam installation if ModLaunch can find it. ModLaunch copies only new or changed files, keeps your local player and mods in place, and archives the old FastResources receipt after replacing the audio assets. Click **Launch** to play with mods again.
 
 **Unpatch** restores the retained game files and undoes FastResources changes. It is available when ModLaunch detects a patched game. For an older standalone patch, Launch and Unpatch can recover `GameAssembly.dll` from a matching clean installation or from the original bytes recorded in `SCPSL_MODPATCH`. ModLaunch verifies the original SHA-256 before using the recovered DLL. If recovery fails, use **Copy game files...** with a clean installation.
-
-With **Check for updates** enabled, Launch checks [MelonLoader Standalone](https://github.com/AnomalyLabsIO/MelonLoader/releases/tag/standalone-latest) and [SCPSL.Modding Minimal](https://github.com/AnomalyLabsIO/SCPSL.Modding/releases/tag/snapshot-latest) independently. A loader fix only downloads the MelonLoader ZIP. Minimal updates the player and FastResources. Patch checks Minimal and leaves loader installation to Launch.
 
 ModLaunch verifies and caches each component under `.modlaunch/tools`. If an update is unavailable, it can use the verified local copy. MelonLoader handles its own Cpp2IL and Unity downloads and can still need internet access to generate interop assemblies on first startup.
 
@@ -42,21 +53,23 @@ Copy compatible files into the `Mods`, `Plugins`, `UserLibs` and `UserData` fold
 | `--modlaunch-patch` | Patch in place using a valid existing backup. |
 | `--modlaunch-restore` | Restore the retained game files and any FastResources changes, then exit. |
 | `--modlaunch-fast-resources` / `--modlaunch-no-fast-resources` | Enable or restore FastResources during Launch. Omit both to keep the current choice. |
-| `--modlaunch-check-updates` / `--modlaunch-no-check-updates` | Override the saved preference for Launch or Patch. |
+| `--modlaunch-loader=standalone` / `--modlaunch-loader=upstream` | Override the saved loader for this Launch or Patch. FastResources requires standalone. |
+| `--modlaunch-check-updates` | Check for updates before Launch or Patch. Patch only prepares the player and game files. |
+| `--modlaunch-no-check-updates` | Use local ModLaunch components only, even if a required package is missing. |
 
 Game arguments are forwarded during Launch. Put any literal launcher-style argument after `--`. Scripts using retired staged-launch flags receive an error.
 
 ## Downloads
 
-- `SCPSL-ModLaunch.exe` is the single-file Windows x64 launcher. On a fresh install, leave **Check for updates** enabled so the first Launch can download ModPatch, MelonLoader and SCPSL.Modding Minimal. To update ModLaunch itself, replace only the EXE.
-- `SCPSL-ModLaunch-win-x64.zip` includes the same launcher, all three extracted components, the README and license notices. The replacement player stays under `.modlaunch/tools` until ModLaunch has backed up the original `SCPSL.exe`.
+- `SCPSL-ModLaunch.exe` is the single-file Windows x64 launcher. First Launch downloads ModPatch and the components for the selected loader.
+- `SCPSL-ModLaunch-win-x64.zip` includes the same launcher, ModPatch, both loaders, SCPSL.Modding Minimal, the README and license notices. The player and inactive loader stay under `.modlaunch/tools` until needed.
 - Each download has a matching `.sha256` file.
 
 ## Building
 
 Run `./scripts/package.ps1` with PowerShell 7 and a .NET 8 or newer SDK. The script tests the project and writes both downloads and their checksums to `artifacts/release`. Use `-OutputDirectory` to choose a different destination. To build only the launcher, run `dotnet publish src/SCPSL.ModLaunch -c Release`.
 
-CI (`CI=true` or `GITHUB_ACTIONS=true`) uses the [latest stable ModPatch release](https://github.com/AnomalyLabsIO/SCPSL-ModPatch/releases/latest) and the two rolling releases above. A local build checks each sibling project for a development ZIP and its SHA-256 sidecar.
+CI (`CI=true` or `GITHUB_ACTIONS=true`) uses the [latest stable ModPatch release](https://github.com/AnomalyLabsIO/SCPSL-ModPatch/releases/latest) and the two rolling releases above. Both CI and local packaging fetch and verify the pinned LavaGang v0.7.5 x64 release. A local build checks each sibling project for a development ZIP and its SHA-256 sidecar.
 
 | Component | Path relative to this repository |
 | --- | --- |
@@ -64,7 +77,7 @@ CI (`CI=true` or `GITHUB_ACTIONS=true`) uses the [latest stable ModPatch release
 | MelonLoader | `../MelonLoader/Output/MelonLoader.win-x64.zip` |
 | SCPSL.Modding | `../SCPSL.Modding/build/SCPSL.Modding.Minimal.win-x64.zip` |
 
-Missing archives fall back individually to public releases. A missing or mismatched checksum on an existing local archive fails packaging. New installations with development components default to update checks off, so you can test local changes. Existing preferences take precedence.
+Missing archives fall back individually to public releases. A missing or mismatched checksum on an existing local archive fails packaging. Use Launch to keep local development builds in place.
 
 ## Linux Support
 

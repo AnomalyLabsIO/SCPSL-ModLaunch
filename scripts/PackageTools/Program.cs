@@ -16,14 +16,17 @@ using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
 http.DefaultRequestHeaders.UserAgent.ParseAdd("SCPSL-ModLaunch-Packaging/1.0");
 http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
 var tools = new PersistentTools(cache, http, patch == null ? null : OpenPatch, Console.WriteLine);
-// Package the definition that came with this release. Launch checks for later definition revisions.
+// Ship the release definition. Only Update and Launch selects newer revisions.
 var engine = await tools.ResolvePatchAsync(patch == null, _ => false, default, updateDefinition: false);
 _ = ModPatchBundle.Read(engine.Directory);
 Console.WriteLine($"Selected ModPatch {engine.ModPatchVersion}.");
 if (minimal != null) await tools.Modding.ImportAsync(minimal.Value.Path, minimal.Value.Hash, default);
 else await tools.Modding.ResolveAsync(null, true, default);
 if (loader != null) await tools.Modding.ImportAsync(loader.Value.Path, loader.Value.Hash, default);
-else await tools.Modding.ResolveLoaderAsync(null, true, default);
+await tools.Modding.ResolveAsync(ModdingSource.Loader, null, loader != null ? UpdatePolicy.Offline : UpdatePolicy.Update,
+    default, forUpstreamLayer: true);
+// Seed the pinned upstream fallback too. The cache stores its proxy as inert data until activation.
+await tools.Modding.ResolveAsync(ModdingSource.Official, null, UpdatePolicy.Repair, default);
 
 string destination = Path.Combine(release, ".modlaunch");
 Directory.CreateDirectory(destination);

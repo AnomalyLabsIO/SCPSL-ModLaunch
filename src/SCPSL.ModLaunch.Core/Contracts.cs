@@ -21,6 +21,21 @@ public static class GameFileContract
 
     internal static byte[] DisableDirectStorage(byte[] original) => System.Text.Encoding.Latin1.GetBytes(
         DirectStorageSetting.Replace(System.Text.Encoding.Latin1.GetString(original), "${1}False"));
+
+    // Upstream Cpp2IL reads the file directly. Only the four-byte version field may differ.
+    internal static bool VerifyMetadata(string root, string backup, string originalHash, int version)
+    {
+        byte[] original = File.ReadAllBytes(backup);
+        if (original.Length < 8 || !FileOps.HashEquals(Provisioning.PersistentTools.Hash(original), originalHash))
+            throw new InvalidDataException("The original metadata changed during Patch.");
+        var word = original.AsSpan(4, 4);
+        bool changed = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(word) != version;
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(word, version);
+        if (!FileOps.HashEquals(Provisioning.PersistentTools.Hash(original),
+            FileOps.Hash(FileOps.SafePath(root, SessionTransaction.RuntimeMetadataPath))))
+            throw new InvalidDataException("ModPatch did not produce the expected metadata header or changed other metadata bytes.");
+        return changed;
+    }
 }
 
 /// <summary>Verified ModPatch output identity; ModLaunch does not parse or edit Unity settings.</summary>
@@ -80,11 +95,18 @@ internal sealed record LauncherDistribution(bool Development)
     internal const string FileName = "distribution.json";
 }
 
+[System.Text.Json.Serialization.JsonConverter(typeof(System.Text.Json.Serialization.JsonStringEnumConverter))]
+public enum LoaderMode { Standalone, Upstream }
+
+public enum UpdatePolicy { Repair, Update, Offline }
+
 public sealed class ModLaunchSettings
 {
     public string MelonLoaderVersion { get; set; } = "0.7.3";
     public string AdapterRepository { get; set; } = "AnomalyLabsIO/SCPSL-ModLaunch";
+    // Kept for settings files shared with older launchers. Each invocation now selects its own policy.
     public bool CheckForUpdates { get; set; } = true;
+    public LoaderMode LoaderMode { get; set; } = LoaderMode.Standalone;
     public bool EnableFastResources { get; set; } = true;
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? CopySource { get; set; }
@@ -95,7 +117,12 @@ public sealed class ModLaunchSettings
     public static ModLaunchSettings Load(string root)
     {
         string path = FileOps.SafePath(root, ".modlaunch/settings.json");
-        if (File.Exists(path)) return FileOps.ReadJson<ModLaunchSettings>(path);
+        if (File.Exists(path))
+        {
+            var settings = FileOps.ReadJson<ModLaunchSettings>(path);
+            if (!Enum.IsDefined(settings.LoaderMode)) throw new InvalidDataException("Unknown MelonLoader selection.");
+            return settings;
+        }
         // Do not immediately replace local development builds with public snapshots.
         string distribution = FileOps.SafePath(root, ".modlaunch/" + LauncherDistribution.FileName);
         return new ModLaunchSettings

@@ -139,6 +139,7 @@ public static class GameInstallCopy
             {
                 ct.ThrowIfCancellationRequested();
                 if (top && (entry.Name.Equals(LauncherInstallation.ExecutableName, StringComparison.OrdinalIgnoreCase) ||
+                    entry.Name.Equals(GameFileBackup.ProxyPath, StringComparison.OrdinalIgnoreCase) ||
                     entry.Name.Equals(".modlaunch", StringComparison.OrdinalIgnoreCase) ||
                     entry.Name.StartsWith(".modlaunch-copy-", StringComparison.OrdinalIgnoreCase) ||
                     refresh && LocalFiles.Contains(entry.Name))) continue;

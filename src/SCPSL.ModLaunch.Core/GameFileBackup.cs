@@ -28,6 +28,21 @@ public sealed class GameFileBackup(string root)
 
     public bool IsAvailable() => File.Exists(StatePath) && ReadState().Complete;
 
+    internal bool HasPlayer(LoaderMode mode)
+    {
+        if (!File.Exists(StatePath)) return false;
+        var state = ReadState();
+        if (!state.Complete || state.Patch?.PlayerSha256 == null || state.Patch.Mode != mode ||
+            state.PendingPatch != null || state.Write != null || state.Refresh != null ||
+            PatchPaths.Any(relative => !File.Exists(Live(relative))) ||
+            !FileOps.HashEquals(ObserveOne(Live(ModdingPackage.Player)), state.Patch.PlayerSha256) ||
+            File.Exists(Live(LegacyProxyPath)) || File.Exists(Live(RuntimeInstallation.BootstrapPluginPath))) return false;
+        if (mode == LoaderMode.Standalone) return !File.Exists(Live(ProxyPath));
+        return state.Modded.GetValueOrDefault(ProxyPath) is { } proxy && FileOps.HashEquals(ObserveOne(Live(ProxyPath)), proxy) &&
+            !File.Exists(Live(RuntimeInstallation.Bootstrap)) &&
+            !File.Exists(Live(FastResources.Receipt));
+    }
+
     internal (bool HasBackup, string PatchState, string? GameVersion) InspectPatch()
     {
         if (!File.Exists(StatePath))
@@ -145,10 +160,10 @@ public sealed class GameFileBackup(string root)
         PatchAsync(createBackup, tools, null, null, null, (receipt, _) => patch(receipt));
 
     internal Task<PatchIdentity> PatchAsync(bool createBackup, PatchTools tools, Func<string, string, Task> patch) =>
-        PatchAsync(createBackup, tools.Fingerprint, tools.ModPatchVersion, tools.PatchInfoSha256, tools.PlayerSha256, patch);
+        PatchAsync(createBackup, tools.Fingerprint, tools.ModPatchVersion, tools.PatchInfoSha256, tools.PlayerSha256, patch, tools.Mode);
 
     private async Task<PatchIdentity> PatchAsync(bool createBackup, string tools, string? modPatchVersion, string? patchInfoSha256,
-        string? playerSha256, Func<string, string, Task> patch)
+        string? playerSha256, Func<string, string, Task> patch, LoaderMode mode = LoaderMode.Standalone)
     {
         EnsureIdle();
         if (createBackup && !IsAvailable()) Create(readRecord: modPatchVersion != null);
@@ -159,6 +174,13 @@ public sealed class GameFileBackup(string root)
         RecoverMissingAssembly(state);
         VerifyOriginals(state);
         var live = Observe(PatchPaths);
+        if (live[ModdingPackage.Player] == null && state.Modded.GetValueOrDefault(ModdingPackage.Player) != null)
+        {
+            // A removed, previously installed player can be rebuilt from the retained original.
+            state = FinishWrites(BeginWrites(state, "patch-inputs",
+                new() { [ModdingPackage.Player] = null }, new() { [ModdingPackage.Player] = state.Hashes[ModdingPackage.Player] }));
+            live[ModdingPackage.Player] = state.Hashes[ModdingPackage.Player];
+        }
         foreach (var file in live)
             if (file.Value == null) throw new FileNotFoundException($"The required game file is missing: {file.Key}.");
 
@@ -179,9 +201,10 @@ public sealed class GameFileBackup(string root)
         }
 
         string unity = FileOps.Hash(Live("UnityPlayer.dll"));
-        if (state.Patch is { } current && current.Tools == tools && current.UnityHash == unity &&
+        if (state.Patch is { } current && current.Mode == mode && current.Tools == tools && current.UnityHash == unity &&
             FileOps.HashEquals(current.PlayerSha256, playerSha256) &&
-            (playerSha256 == null || MatchesPlayerAndPreservedFiles(live, state.Hashes, playerSha256)) &&
+            (playerSha256 == null || mode == LoaderMode.Upstream && FileOps.HashEquals(live[ModdingPackage.Player], playerSha256) ||
+                MatchesPlayerAndPreservedFiles(live, state.Hashes, playerSha256)) &&
             live.All(file => state.Modded.TryGetValue(file.Key, out string? hash) && FileOps.HashEquals(file.Value, hash)) &&
             (modPatchVersion == null || record is { HasConfiguredPatches: true } &&
                 record.ModPatchVersion == modPatchVersion && FileOps.HashEquals(record.PatchInfoSha256, patchInfoSha256)))
@@ -193,6 +216,7 @@ public sealed class GameFileBackup(string root)
             : [];
         var pending = new PatchIdentity(tools, unity, "", 0, Guid.NewGuid().ToString("N"))
         {
+            Mode = mode,
             ModPatchVersion = modPatchVersion, PatchInfoSha256 = patchInfoSha256, PlayerSha256 = playerSha256,
             Candidates = candidates.Count == 0 ? null : candidates
         };
@@ -236,14 +260,39 @@ public sealed class GameFileBackup(string root)
         FinishWrites(BeginWrites(state, "install-game", current, expected));
     }
 
+    // Record ownership before activation so even a power loss between the copy and
+    // the final validation leaves Restore with an exact, removable proxy identity.
+    internal void InstallProxy(string source, string sha256)
+    {
+        EnsureIdle();
+        var state = LoadComplete();
+        if (state.Patch?.Mode != LoaderMode.Upstream || !IsHash(sha256) ||
+            ObserveOne(Live(RuntimeInstallation.Bootstrap)) != null || state.Hashes.GetValueOrDefault(ProxyPath) != null)
+            throw new IOException("Cannot activate the upstream proxy with the current player or bootstrap.");
+        RequireHash(Original(ProxyPath), null);
+        if (ObserveOne(Live(ProxyPath)) is { } existing)
+        {
+            if (FileOps.HashEquals(existing, sha256) && FileOps.HashEquals(state.Modded.GetValueOrDefault(ProxyPath), sha256)) return;
+            throw new IOException("winhttp.dll changed during installation.");
+        }
+        RequireHash(source, sha256);
+        state.Hashes[ProxyPath] = null;
+        state.Modded[ProxyPath] = sha256;
+        Save(state);
+        RequireHash(Live(ProxyPath), null);
+        FileOps.CopyVerified(source, Live(ProxyPath), sha256);
+        RequireHash(Live(ProxyPath), sha256);
+    }
+
     // Old proxies cannot coexist with the player's direct bootstrap. Preserve even an
     // unrecorded winhttp.dll before removing it, and never claim an unrelated version.dll.
-    private void RetireProxies(State? state, Action<string>? log)
+    private void RetireProxies(State? state, Action<string>? log, string? keepProxy = null)
     {
         foreach (string relative in new[] { ProxyPath, LegacyProxyPath })
         {
             string? hash = ObserveOne(Live(relative));
             if (hash == null) continue;
+            if (relative == ProxyPath && FileOps.HashEquals(hash, keepProxy)) continue;
             if (relative == LegacyProxyPath &&
                 (state == null || !state.Hashes.TryGetValue(relative, out var original) || original != null ||
                  !FileOps.HashEquals(hash, state.Modded.GetValueOrDefault(relative)) &&
@@ -282,7 +331,21 @@ public sealed class GameFileBackup(string root)
             !FileOps.HashEquals(player, state.Hashes[ModdingPackage.Player]) &&
             FileOps.HashEquals(player, ObserveOne(Live(ModdingPackage.Player))))
             retained[ModdingPackage.Player] = player;
-        Save(state with { Patch = null, ModdedValues = retained });
+        string? proxy = state.Patch.Mode == LoaderMode.Upstream ? state.Modded.GetValueOrDefault(ProxyPath) : null;
+        if (proxy != null && File.Exists(Live(ProxyPath)))
+        {
+            RequireHash(Live(ProxyPath), proxy);
+            ArchiveProxy(ProxyPath, proxy);
+            RequireHash(Live(ProxyPath), proxy);
+            File.Delete(Live(ProxyPath));
+        }
+        else proxy = null;
+        try { Save(state with { Patch = null, ModdedValues = retained }); }
+        catch
+        {
+            if (proxy != null && !File.Exists(Live(ProxyPath))) FileOps.CopyVerified(ProxyHistory(ProxyPath, proxy), Live(ProxyPath), proxy);
+            throw;
+        }
     }
 
     public bool Restore(Func<IReadOnlyList<string>, bool> confirm)
@@ -326,9 +389,15 @@ public sealed class GameFileBackup(string root)
         return true;
     }
 
+    internal void FinishPendingRestore()
+    {
+        if (File.Exists(StatePath) && ReadState() is { Complete: true, Write.Kind: "restore" } state)
+            FinishWrites(state);
+    }
+
     // Resume old writes before inspecting Steam updates. An interrupted proxy install
     // still has valid game-file work, but its obsolete DLL must never be reinstalled.
-    public void RecoverInstallation(Action<string>? log = null)
+    public void RecoverInstallation(Action<string>? log = null, string? targetProxy = null)
     {
         EnsureIdle();
         if (!File.Exists(StatePath) || ReadState() is not { Complete: true } state)
@@ -348,10 +417,14 @@ public sealed class GameFileBackup(string root)
             Save(state);
         }
         state = RecoverPatch(FinishWrites(state));
-        RetireProxies(state, log);
+        bool keepProxy = targetProxy != null && state.Patch?.Mode == LoaderMode.Upstream &&
+            FileOps.HashEquals(state.Modded.GetValueOrDefault(ProxyPath), targetProxy) &&
+            FileOps.HashEquals(ObserveOne(Live(ProxyPath)), targetProxy) && !File.Exists(Live(RuntimeInstallation.Bootstrap));
+        RetireProxies(state, log, keepProxy ? targetProxy : null);
         bool changed = false;
         foreach (string path in new[] { ProxyPath, LegacyProxyPath })
         {
+            if (path == ProxyPath && keepProxy) continue;
             if (!state.Hashes.TryGetValue(path, out var original) || original != null) continue;
             state.Hashes.Remove(path);
             state.Modded.Remove(path);
@@ -397,7 +470,16 @@ public sealed class GameFileBackup(string root)
         var result = ReadReceipt(receiptBytes);
         if (result.Files.Any(file => !FileOps.HashEquals(live[file.RelativePath], file.Sha256)))
             throw new InvalidDataException("The interrupted Patch receipt does not match the live game files. Use Restore before retrying.");
-        if (pending.PlayerSha256 != null && (result.BundleVersion != null ||
+        if (pending.Mode == LoaderMode.Upstream)
+        {
+            if (!FileOps.HashEquals(live[ModdingPackage.Player], pending.PlayerSha256) ||
+                result.BundleVersion == null || !result.BundleVersion.Matches(result.GameVersion, live[GameFileContract.BundleVersionPath]!) ||
+                (result.BundleVersion.Status == "applied") == FileOps.HashEquals(live[GameFileContract.BundleVersionPath], inputs[GameFileContract.BundleVersionPath]))
+                throw new InvalidDataException("The upstream player or corrected game version does not match the patch receipt.");
+            const string metadata = SessionTransaction.RuntimeMetadataPath;
+            GameFileContract.VerifyMetadata(root, PatchInputPath(pending, metadata), inputs[metadata]!, result.MetadataVersion);
+        }
+        else if (pending.PlayerSha256 != null && (result.BundleVersion != null ||
             !MatchesPlayerAndPreservedFiles(live, inputs, pending.PlayerSha256)))
             throw new InvalidDataException("The selected player or preserved game files do not match the patch inputs.");
         if (pending.ModPatchVersion != null)
@@ -739,6 +821,7 @@ public sealed class GameFileBackup(string root)
     }
 
     private static bool ValidPatch(PatchIdentity patch, bool completed) =>
+        Enum.IsDefined(patch.Mode) && (patch.Mode != LoaderMode.Upstream || patch.PlayerSha256 != null) &&
         IsHash(patch.UnityHash) && IsHash(patch.Tools) && Guid.TryParseExact(patch.Attempt, "N", out _) &&
         (patch.PlayerSha256 == null || patch.ModPatchVersion != null && IsHash(patch.PlayerSha256)) &&
         (patch.GameVersion == null || Version.TryParse(patch.GameVersion, out _)) &&
@@ -795,16 +878,30 @@ public sealed class GameFileBackup(string root)
             if (File.Exists(parent)) throw new IOException($"A file occupies a required game directory: {parent}");
     }
 
-    public void VerifyLaunch(Action<string> log)
+    public void VerifyLaunch(Action<string> log, LoaderMode mode = LoaderMode.Standalone)
     {
         EnsureIdle();
-        RetireProxies(null, log);
         var state = LoadComplete();
-        if (state.Patch?.PlayerSha256 == null || state.Write != null || state.PendingPatch != null || state.Refresh != null)
+        if (state.Patch?.PlayerSha256 == null || state.Patch.Mode != mode || state.Write != null || state.PendingPatch != null || state.Refresh != null)
             throw new IOException("Game preparation is incomplete.");
         RequireHash(Live(ModdingPackage.Player), state.Patch.PlayerSha256);
-        if (File.Exists(Live(ProxyPath)) || File.Exists(Live(LegacyProxyPath)) || File.Exists(Live(RuntimeInstallation.BootstrapPluginPath)))
+        if (File.Exists(Live(LegacyProxyPath)) || File.Exists(Live(RuntimeInstallation.BootstrapPluginPath)))
             throw new IOException("A legacy proxy or bootstrap plugin appeared during preparation. Restart ModLaunch to check it.");
+        if (mode == LoaderMode.Upstream)
+        {
+            string proxy = state.Modded.GetValueOrDefault(ProxyPath) ?? throw new IOException("The upstream proxy is not installed.");
+            RequireHash(Live(ProxyPath), proxy);
+            RequireHash(Live(RuntimeInstallation.Bootstrap), null);
+            var owner = RuntimeInstallation.ReadOwnership(root);
+            var layer = owner.Files.SingleOrDefault(file => file.RelativePath == RuntimeInstallation.CompatibilityLayer);
+            if (owner.Mode != mode || layer == null || !ArtifactCache.IsHash(owner.CompatibilityArchiveSha256) ||
+                owner.InstalledPaths?.Contains(layer.RelativePath) != true)
+                throw new IOException("The SCP:SL compatibility layer is missing. Restart ModLaunch to repair it.");
+            RequireHash(Live(layer.RelativePath), layer.Sha256);
+            RequireHash(Live(FastResources.Receipt), null);
+            return;
+        }
+        RetireProxies(null, log);
         if (!File.Exists(Live(RuntimeInstallation.Bootstrap)))
             throw new FileNotFoundException($"The loader is missing {RuntimeInstallation.Bootstrap}.");
     }
@@ -825,6 +922,7 @@ public sealed class GameFileBackup(string root)
 
     public sealed record PatchIdentity(string Tools, string UnityHash, string UnityVersion, int MetadataVersion, string Attempt)
     {
+        public LoaderMode Mode { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? GameVersion { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

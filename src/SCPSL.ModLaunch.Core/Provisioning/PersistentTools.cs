@@ -7,13 +7,15 @@ using System.Text.Json;
 namespace SCPSL.ModLaunch.Core.Provisioning;
 
 public sealed record PatchTools(string Directory, string DefinitionRevision, string Fingerprint, string ModPatchVersion, string PatchInfoSha256,
-    string? PlayerSha256 = null)
+    string? PlayerSha256 = null, LoaderMode Mode = LoaderMode.Standalone)
 {
-    internal PatchTools WithPlayer(string sha256) => this with
+    internal PatchTools WithPlayer(string sha256, LoaderMode mode = LoaderMode.Standalone) => this with
     {
+        Mode = mode,
         PlayerSha256 = sha256,
-        Fingerprint = PersistentTools.Hash(Encoding.UTF8.GetBytes(
-            $"modding-player\n{Fingerprint}\n{sha256}\nmetadata=preserve\nbundle-version=preserve"))
+        Fingerprint = PersistentTools.Hash(Encoding.UTF8.GetBytes(mode == LoaderMode.Upstream
+            ? $"modpatch-player\n{Fingerprint}\n{sha256}\nmetadata=write\nbundle-version=correct"
+            : $"modding-player\n{Fingerprint}\n{sha256}\nmetadata=preserve\nbundle-version=preserve"))
     };
 }
 
@@ -52,12 +54,16 @@ public sealed class PersistentTools
         Modding = new ModdingSource(cache, artifacts, log);
     }
 
-    public Task<PatchTools> ResolvePatchAsync(bool checkUpdates, Func<string, bool> confirm, CancellationToken ct) =>
-        ResolvePatchAsync(checkUpdates, confirm, ct, updateDefinition: true);
+    internal string UnityVersion(string root) => ModPatchBundle.UnityVersion(readProductVersion(FileOps.SafePath(root, "UnityPlayer.dll")));
 
-    internal async Task<PatchTools> ResolvePatchAsync(bool checkUpdates, Func<string, bool> confirm, CancellationToken ct,
-        bool updateDefinition)
+    public Task<PatchTools> ResolvePatchAsync(bool checkUpdates, Func<string, bool> confirm, CancellationToken ct, bool updateDefinition = true) =>
+        ResolvePatchAsync(checkUpdates ? UpdatePolicy.Update : UpdatePolicy.Offline, confirm, ct, updateDefinition: updateDefinition);
+
+    internal async Task<PatchTools> ResolvePatchAsync(UpdatePolicy policy, Func<string, bool> confirm, CancellationToken ct,
+        string? upstreamUnity = null, bool updateDefinition = true)
     {
+        bool checkUpdates = policy == UpdatePolicy.Update;
+        bool allowDownload = policy != UpdatePolicy.Offline;
         string target = FileOps.SafePath(cache, "tools/ModPatch");
         string previous = FileOps.SafePath(cache, "tools/.ModPatch-previous");
         if (!Directory.Exists(target) && Directory.Exists(previous)) FileOps.MoveDirectory(previous, target);
@@ -73,21 +79,28 @@ public sealed class PersistentTools
             RemoteEngine? initial = null;
             if (bundle == null && localPackage == null)
             {
-                initial = checkUpdates ? await CheckEngineAsync(null, ct) : null;
+                initial = allowDownload ? await TryCheckAsync(() => CheckEngineAsync(null, ct), ct) : null;
                 if (initial == null) throw MissingPackage();
                 packaged = await ResolveEnginePackageAsync(initial.Tag, initial.Digest, true, _ => Task.CompletedTask, ct);
             }
             string installed = bundle != null ? target : Packaged();
             bundle ??= ModPatchBundle.Read(installed, verifyPackage: false);
             Origin origin = File.Exists(originPath) ? ReadOrigin(target, bundle) : BuildOrigin(installed, bundle, initial);
-            bool missingEngine = !File.Exists(executable);
+            var player = upstreamUnity == null ? null : bundle.Files.SingleOrDefault(file =>
+                file.RelativePath == $"clean_launchers/{upstreamUnity}/SCPSL.exe");
+            string? playerPath = player == null ? null : FileOps.SafePath(target, player.RelativePath);
+            bool missingEngine = !File.Exists(executable) || playerPath != null && !File.Exists(playerPath);
             bool replaceEngine = !bundle.SupportsPatchRecord ||
+                upstreamUnity != null && (player == null || !bundle.Capabilities.Contains(ModPatchBundle.BundleVersionCapability) ||
+                    File.Exists(playerPath) && !ArtifactCache.Matches(playerPath, player.Sha256)) ||
                 (installed != target && Directory.Exists(target)) ||
-                (!missingEngine && (!ArtifactCache.Matches(executable, bundle.ExecutableSha256) ||
+                (File.Exists(executable) && (!ArtifactCache.Matches(executable, bundle.ExecutableSha256) ||
                     string.IsNullOrWhiteSpace(readProductVersion(executable))));
-            var replacement = initial == null && checkUpdates
-                ? await CheckEngineAsync(replaceEngine ? null : origin with { EngineRevision = bundle.SourceRevision }, ct) : null;
-            string? definitionRevision = checkUpdates && updateDefinition ? await CheckDefinitionAsync(origin.DefinitionRevision, ct) : null;
+            bool repair = allowDownload && localPackage == null && (replaceEngine || missingEngine && origin.EngineDigest == null);
+            var replacement = initial == null && (checkUpdates || repair)
+                ? await TryCheckAsync(() => CheckEngineAsync(replaceEngine || repair ? null : origin with { EngineRevision = bundle.SourceRevision }, ct), ct) : null;
+            string? definitionRevision = checkUpdates && updateDefinition
+                ? await TryCheckAsync(() => CheckDefinitionAsync(origin.DefinitionRevision, ct), ct) : null;
 
             string? incoming = initial == null ? null : packaged;
             try
@@ -97,7 +110,7 @@ public sealed class PersistentTools
                 {
                     incoming = await TryCheckAsync(() => ResolveEnginePackageAsync(replacement.Tag, replacement.Digest, true, async candidate =>
                         {
-                            if (!replaceEngine && !await IsNewerAsync(bundle.SourceRevision, candidate.SourceRevision, ct))
+                            if (!replaceEngine && !repair && !await IsNewerAsync(bundle.SourceRevision, candidate.SourceRevision, ct))
                                 throw new InvalidDataException("The ModPatch asset source is not ahead of the selected engine.");
                         }, ct), ct);
                     if (incoming != null)
@@ -129,7 +142,7 @@ public sealed class PersistentTools
                         incoming = Packaged();
                     else if (origin.EngineTag != null && origin.EngineDigest != null)
                     {
-                        incoming = await TryCheckAsync(() => ResolveEnginePackageAsync(origin.EngineTag, origin.EngineDigest, checkUpdates, candidate =>
+                        incoming = await TryCheckAsync(() => ResolveEnginePackageAsync(origin.EngineTag, origin.EngineDigest, allowDownload, candidate =>
                         {
                             if (!FileOps.HashEquals(candidate.SourceSha256, origin.EngineSourceHash))
                                 throw new InvalidDataException("The recovered ModPatch package has a different source identity.");
@@ -177,7 +190,7 @@ public sealed class PersistentTools
                         {
                             string cached = FileOps.SafePath(cache, $"downloads/patchinfo-{origin.DefinitionHash}.json");
                             string? recovered = ArtifactCache.Matches(cached, origin.DefinitionHash) ? cached : null;
-                            if (recovered == null && checkUpdates)
+                            if (recovered == null && allowDownload)
                                 recovered = await TryCheckAsync(() => artifacts.DownloadAsync(DefinitionUrl(origin.DefinitionRevision),
                                     cached, origin.DefinitionHash, false, ct, maximumBytes: 8L * 1024 * 1024), ct);
                             if (recovered != null)
@@ -211,7 +224,7 @@ public sealed class PersistentTools
     }
 
     private static IOException MissingPackage() =>
-        new("No verified ModPatch package is available. Enable updates with internet access or extract the complete SCPSL-ModLaunch ZIP.");
+        new("No verified ModPatch package is available. Connect to the internet or extract the complete SCPSL-ModLaunch ZIP.");
 
     private (string Version, string Hash) VerifiedEngine(string directory, ModPatchBundle bundle)
     {
@@ -251,29 +264,48 @@ public sealed class PersistentTools
         }
     }
 
-    private async Task<RemoteEngine?> CheckEngineAsync(Origin? origin, CancellationToken ct) =>
-        await TryCheckAsync(async () =>
+    internal Origin? InspectPatchTools(string? unity)
+    {
+        string directory = FileOps.SafePath(cache, "tools/ModPatch");
+        var bundle = ModPatchBundle.ReadInstalled(directory);
+        if (bundle == null || !File.Exists(FileOps.SafePath(directory, ModPatchBundle.Manifest))) return null;
+        try
         {
-            using var release = JsonDocument.Parse(await artifacts.GetTextAsync(Api + "/releases/latest", ct));
-            var json = release.RootElement;
-            string tag = json.GetProperty("tag_name").GetString() ?? "";
-            if (!Version.TryParse(tag.TrimStart('v'), out Version? version) || version.Build < 0 ||
-                json.GetProperty("prerelease").GetBoolean() || json.GetProperty("draft").GetBoolean()) return null;
-            if (origin != null && ((Version.TryParse(origin.EngineVersion, out Version? local) && version <= local) ||
-                !await IsNewerAsync(origin.EngineRevision, tag, ct))) return null;
-            var assets = json.GetProperty("assets").EnumerateArray().ToArray();
-            var asset = assets.Single(item => item.GetProperty("name").GetString() == EngineArchive);
-            string digest = await artifacts.ReleaseDigestAsync(asset, assets, EngineUrl(tag), ct);
-            return new RemoteEngine(version.ToString(), tag, digest);
-        }, ct);
+            VerifiedEngine(directory, bundle);
+            if (unity != null)
+            {
+                var player = bundle.CleanPlayer(directory, unity);
+                if (!ArtifactCache.Matches(FileOps.SafePath(directory, player.RelativePath), player.Sha256)) return null;
+            }
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or InvalidDataException) { return null; }
+        return ReadOrigin(directory, bundle) with { EngineRevision = bundle.SourceRevision };
+    }
 
-    private async Task<string?> CheckDefinitionAsync(string baseline, CancellationToken ct) =>
-        await TryCheckAsync(async () =>
-        {
-            using var document = JsonDocument.Parse(await artifacts.GetTextAsync(Api + "/commits?sha=master&path=Shared_Files%2Fpatchinfo.json&per_page=1", ct));
-            string? sha = document.RootElement.EnumerateArray().FirstOrDefault().GetProperty("sha").GetString();
-            return ArtifactCache.IsHash(sha, 40) && await IsNewerAsync(baseline, sha!, ct) ? sha : null;
-        }, ct);
+    internal async Task<RemoteEngine?> CheckEngineAsync(Origin? origin, CancellationToken ct, bool probe = false)
+    {
+        using var release = JsonDocument.Parse(await artifacts.GetTextAsync(Api + "/releases/latest", ct));
+        var json = release.RootElement;
+        string tag = json.GetProperty("tag_name").GetString() ?? "";
+        if (!Version.TryParse(tag.TrimStart('v'), out Version? version) || version.Build < 0 ||
+            json.GetProperty("prerelease").GetBoolean() || json.GetProperty("draft").GetBoolean())
+            throw new InvalidDataException("Unexpected ModPatch release.");
+        if (origin != null && ((Version.TryParse(origin.EngineVersion, out Version? local) && version <= local) ||
+            !await IsNewerAsync(origin.EngineRevision, tag, ct))) return null;
+        var assets = json.GetProperty("assets").EnumerateArray().ToArray();
+        var asset = assets.Single(item => item.GetProperty("name").GetString() == EngineArchive);
+        string digest = probe ? ArtifactCache.ApiDigest(asset) ?? throw new InvalidDataException("Missing ModPatch digest.") :
+            await artifacts.ReleaseDigestAsync(asset, assets, EngineUrl(tag), ct);
+        return new RemoteEngine(version.ToString(), tag, digest);
+    }
+
+    internal async Task<string?> CheckDefinitionAsync(string baseline, CancellationToken ct)
+    {
+        using var document = JsonDocument.Parse(await artifacts.GetTextAsync(Api + "/commits?sha=master&path=Shared_Files%2Fpatchinfo.json&per_page=1", ct));
+        string? sha = document.RootElement.EnumerateArray().FirstOrDefault().GetProperty("sha").GetString();
+        if (!ArtifactCache.IsHash(sha, 40)) throw new InvalidDataException("Invalid ModPatch definition revision.");
+        return await IsNewerAsync(baseline, sha!, ct) ? sha : null;
+    }
 
     private async Task<bool> IsNewerAsync(string baseline, string candidate, CancellationToken ct)
     {
@@ -484,8 +516,8 @@ public sealed class PersistentTools
 
     private string Scratch(string name) => FileOps.SafePath(cache, $"temporary/{name}-{Guid.NewGuid():N}");
     internal static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
-    private sealed record Origin(string EngineRevision, string EngineSourceHash, string? EngineVersion,
+    internal sealed record Origin(string EngineRevision, string EngineSourceHash, string? EngineVersion,
         string DefinitionRevision, string DefinitionHash, List<PreparedFile> EngineFiles,
         string? EngineTag = null, string? EngineDigest = null);
-    private sealed record RemoteEngine(string Version, string Tag, string Digest);
+    internal sealed record RemoteEngine(string Version, string Tag, string Digest);
 }

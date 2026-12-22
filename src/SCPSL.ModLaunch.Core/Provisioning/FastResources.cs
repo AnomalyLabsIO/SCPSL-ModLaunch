@@ -69,21 +69,21 @@ public sealed class FastResources(string root, Action<string> log)
 
     public Task RestoreAsync(CancellationToken ct) => RestoreAsync(ct, null);
 
-    private async Task RestoreAsync(CancellationToken ct, ModdingSource? bundle)
+    private async Task RestoreAsync(CancellationToken ct, ModdingSource? bundle, UpdatePolicy policy = UpdatePolicy.Offline)
     {
         string receipt = FileOps.SafePath(root, Receipt);
         if (Directory.Exists(receipt)) throw new IOException($"A directory occupies {Receipt}.");
         if (!File.Exists(receipt)) return;
-        await RunAsync("restore", ct, bundle);
+        await RunAsync("restore", ct, bundle, policy);
         if (File.Exists(receipt) || Directory.Exists(receipt))
             throw new IOException("FastResources left an undo receipt. Resolve asset conflicts before removing the tool.");
     }
 
     // Restore originals leaves the dormant loader and its caches available for later use.
     // Retire only our unchanged tool, and only once the audio undo data is gone.
-    public async Task UninstallAsync(CancellationToken ct, PersistentTools? tools = null)
+    public async Task UninstallAsync(CancellationToken ct, PersistentTools? tools = null, UpdatePolicy policy = UpdatePolicy.Repair)
     {
-        await RestoreAsync(ct, tools?.Modding);
+        await RestoreAsync(ct, tools?.Modding, policy);
         new GameFileBackup(root).EnsureIdle();
         string path = FileOps.SafePath(root, Executable);
         if (!File.Exists(path)) return;
@@ -105,7 +105,8 @@ public sealed class FastResources(string root, Action<string> log)
         FileOps.WriteJson(FileOps.SafePath(root, ".modlaunch/runtime-owner.json"), owner);
     }
 
-    private async Task<string> RunAsync(string action, CancellationToken ct, ModdingSource? bundle = null)
+    private async Task<string> RunAsync(string action, CancellationToken ct, ModdingSource? bundle = null,
+        UpdatePolicy policy = UpdatePolicy.Offline)
     {
         new GameFileBackup(root).EnsureIdle();
         string path = FileOps.SafePath(root, Executable);
@@ -121,12 +122,8 @@ public sealed class FastResources(string root, Action<string> log)
 
         // An older standalone install may have no ownership record. Prefer the
         // verified cache, then fetch only Minimal if this installation allows it.
-        ModdingPackage package;
-        try { package = await bundle.ResolveAsync(null, false, ct); }
-        catch (IOException) when (!ct.IsCancellationRequested && ModLaunchSettings.Load(root).CheckForUpdates)
-        {
-            package = await bundle.ResolveAsync(null, true, ct);
-        }
+        var package = await bundle.ResolveAsync(ModdingSource.Snapshot, null,
+            policy == UpdatePolicy.Offline ? policy : UpdatePolicy.Repair, ct);
         string stage = FileOps.SafePath(root, $".modlaunch/temporary/restore-{Guid.NewGuid():N}");
         string temporary = FileOps.SafePath(stage, Executable);
         try

@@ -77,6 +77,36 @@ public sealed class ModPatchBundle
         }
     }
 
+    internal static string UnityVersion(string? productVersion)
+    {
+        string value = Regex.Match(productVersion ?? "", @"^\d+\.\d+\.\d+(?:[abfp]\d+|\.\d+)?(?=$|[^0-9A-Za-z.])").Value;
+        return value.Length > 0 ? value : throw new InvalidDataException("UnityPlayer.dll has no supported Unity identity.");
+    }
+
+    internal static bool IsIl2CppProfile(JsonElement profile) =>
+        !profile.TryGetProperty("backend", out var backend) || backend.ValueKind == JsonValueKind.Null ||
+        string.Equals(backend.GetString(), "il2cpp", StringComparison.OrdinalIgnoreCase);
+
+    internal static string SelectLauncher(JsonElement manifest, string unity)
+    {
+        var paths = manifest.GetProperty("versionRanges").EnumerateArray().Where(IsIl2CppProfile)
+            .Select(profile => LauncherPath(profile.GetProperty("cleanLauncherPath").GetString()!))
+            .Where(path => path.Split('/')[1] == unity).Distinct(StringComparer.Ordinal).ToArray();
+        if (paths.Length != 1) throw new InvalidDataException($"No unambiguous clean launcher for Unity {unity} in the pattern manifest.");
+        return paths[0];
+    }
+
+    internal PreparedFile CleanPlayer(string directory, string unity)
+    {
+        if (!Capabilities.Contains(BundleVersionCapability))
+            throw new InvalidDataException("The upstream loader requires ModPatch bundle version correction.");
+        using var manifest = JsonDocument.Parse(File.ReadAllText(FileOps.SafePath(directory, Manifest)),
+            new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        string path = SelectLauncher(manifest.RootElement, unity);
+        return Files.SingleOrDefault(file => file.RelativePath == path)
+            ?? throw new InvalidDataException($"The ModPatch bundle lacks a verified clean player for Unity {unity}.");
+    }
+
     public static string LauncherPath(string manifestPath)
     {
         string path = manifestPath.Replace('\\', '/');

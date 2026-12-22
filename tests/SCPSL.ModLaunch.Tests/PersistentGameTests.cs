@@ -58,7 +58,8 @@ public sealed class PersistentGameTests
                 }, player: File.ReadAllBytes(player));
                 return "";
             });
-        Task Prepare(bool patch = false, bool updates = false) => installer.PrepareAsync(patch, true, updates, _ => false, default);
+        Task Prepare(bool patch = false, bool updates = false) => installer.PrepareAsync(patch, true, LoaderMode.Standalone,
+            updates ? UpdatePolicy.Update : UpdatePolicy.Offline, _ => false, default);
         var backup = new GameFileBackup(game.Root);
         game.Write(winHttp, [99]);
         await Prepare(patch: true);
@@ -146,7 +147,7 @@ public sealed class PersistentGameTests
         await Assert.ThrowsAsync<IOException>(() => Prepare());
         interrupt = false;
         var pending = RuntimeRelease.ReadPending(PathOf(PersistentInstallation.PendingRuntimePath));
-        Assert.Equal(PersistentTools.Hash(feed.Payload!), pending.Modding.ArchiveSha256);
+        Assert.Equal(PersistentTools.Hash(feed.Payload!), pending.Modding!.ArchiveSha256);
         Assert.Equal(PersistentTools.Hash(feed.LoaderPayload!), pending.MelonLoader.ArchiveSha256);
         feed.Publish("other player", "future loader");
         feed.Requests.Clear();
@@ -664,7 +665,7 @@ public sealed class PersistentGameTests
     private static Task ApplyStampedPatch(TestGame game, string receipt, PatchTools tools) =>
         ApplyPatch(game, receipt, selected: tools);
 
-    private static Task ApplyPatch(TestGame game, string receipt, string unityVersion = "6000.4.11f1", PatchTools? selected = null,
+    internal static Task ApplyPatch(TestGame game, string receipt, string unityVersion = "6000.4.11f1", PatchTools? selected = null,
         byte[]? player = null)
     {
         if (player != null) game.Write("SCPSL.exe", player);
@@ -678,11 +679,22 @@ public sealed class PersistentGameTests
             game.Write(Assembly, PatchRecordFixture.Create(record.ToJsonString()));
         }
         else game.Write(Assembly, [.. PatchRecordFixture.Create(null), 74]);
+        BundleVersionCorrection? correction = null;
+        if (selected?.Mode == LoaderMode.Upstream)
+        {
+            var metadata = File.ReadAllBytes(Path.Combine(game.Root, Metadata));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(metadata.AsSpan(4), 39);
+            game.Write(Metadata, metadata);
+            byte[] bundle = TestGame.BundleBytes("15.0.0");
+            game.Write(GameFileContract.BundleVersionPath, bundle);
+            correction = new("14.1.0", "15.0.0", "applied", PersistentTools.Hash(bundle));
+        }
         FileOps.WriteJson(receipt, new PatchResult
         {
             GameVersion = "15.0.0",
             UnityVersion = unityVersion,
             MetadataVersion = 39,
+            BundleVersion = correction,
             Patches = [new PatchAttempt("fixture", "applied")],
             Files = GameFileBackup.PatchPaths.Select(path => new PreparedFile(path, FileOps.Hash(Path.Combine(game.Root, path)))).ToList()
         });

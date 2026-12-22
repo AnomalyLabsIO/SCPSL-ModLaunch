@@ -1,4 +1,8 @@
 using System.IO.Compression;
+using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text.Json;
 using SCPSL.ModLaunch.Core;
@@ -83,6 +87,49 @@ public sealed class LauncherOverviewTests
         var overview = LauncherInspection.Inspect(game.Root);
         Assert.Equal("Unknown", overview.MelonLoaderVersion);
         Assert.Equal("Repair", overview.NextActionText);
+    }
+
+    [Theory]
+    [InlineData("MelonLoader.Distribution", "SL", "0.7.5-SL")]
+    [InlineData("MelonLoader.Distribution", "Other", "0.7.5")]
+    [InlineData("Other", "SL", "0.7.5")]
+    [InlineData("MelonLoader.Distribution", null, "0.7.5")]
+    public void BothOverviewsUseOnlyTheExplicitLoaderLabel(string key, string? label, string expected)
+    {
+        using var game = new TestGame();
+        game.Write("MelonLoader/net6/MelonLoader.dll", LabelledAssembly(key, label));
+
+        Assert.Equal(expected, LauncherInspection.InspectInstallation(game.Root).MelonLoaderVersion);
+        Assert.Equal(expected, LauncherInspection.Inspect(game.Root).MelonLoaderVersion);
+    }
+
+    internal static byte[] LabelledAssembly(string key, string? label)
+    {
+        var metadata = new MetadataBuilder();
+        metadata.AddModule(0, metadata.GetOrAddString("MelonLoader.dll"), metadata.GetOrAddGuid(Guid.NewGuid()), default, default);
+        var assembly = metadata.AddAssembly(metadata.GetOrAddString("MelonLoader"), new Version(0, 7, 5, 0),
+            default, default, 0, AssemblyHashAlgorithm.None);
+        var system = metadata.AddAssemblyReference(metadata.GetOrAddString("System.Runtime"), new Version(6, 0), default, default, 0, default);
+        var type = metadata.AddTypeReference(system, metadata.GetOrAddString("System.Reflection"), metadata.GetOrAddString("AssemblyMetadataAttribute"));
+        var signature = new BlobBuilder();
+        new BlobEncoder(signature).MethodSignature(isInstanceMethod: true).Parameters(2, result => result.Void(), parameters =>
+        {
+            parameters.AddParameter().Type().String();
+            parameters.AddParameter().Type().String();
+        });
+        var constructor = metadata.AddMemberReference(type, metadata.GetOrAddString(".ctor"), metadata.GetOrAddBlob(signature));
+        var value = new BlobBuilder();
+        value.WriteUInt16(1);
+        value.WriteSerializedString(key);
+        if (label != null) // Leave a truncated blob for the malformed attribute case.
+        {
+            value.WriteSerializedString(label);
+            value.WriteUInt16(0);
+        }
+        metadata.AddCustomAttribute(assembly, constructor, metadata.GetOrAddBlob(value));
+        var image = new BlobBuilder();
+        new ManagedPEBuilder(new PEHeaderBuilder(), new MetadataRootBuilder(metadata), new BlobBuilder()).Serialize(image);
+        return image.ToArray();
     }
 
     [Fact]

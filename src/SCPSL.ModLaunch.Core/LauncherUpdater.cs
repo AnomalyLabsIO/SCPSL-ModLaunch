@@ -54,6 +54,33 @@ public sealed class LauncherUpdater : IDisposable
         return client;
     }
 
+    internal sealed record Release(Version Version, string Url, long Size, string? Digest, string? ChecksumUrl);
+
+    internal static async Task<Release?> FindUpdateAsync(ArtifactCache cache, Version installed, CancellationToken ct)
+    {
+        using var release = JsonDocument.Parse(await cache.GetTextAsync($"https://api.github.com/repos/{Repository}/releases/latest", ct));
+        var document = release.RootElement;
+        if (document.GetProperty("draft").GetBoolean() || document.GetProperty("prerelease").GetBoolean()) return null;
+        string tag = document.GetProperty("tag_name").GetString() ?? "";
+        if (!TryReleaseVersion(tag, out var version)) throw new InvalidDataException("Unsupported launcher release tag.");
+        if (version <= Normalize(installed)) return null;
+        var assets = document.GetProperty("assets").EnumerateArray().ToArray();
+        var matches = assets.Where(asset => asset.GetProperty("name").GetString() == AssetName).ToArray();
+        if (matches.Length != 1) throw new InvalidDataException($"Expected exactly one {AssetName} release asset.");
+        var asset = matches[0];
+        long size = asset.GetProperty("size").GetInt64();
+        if (size <= 0 || size > MaximumExecutableBytes) throw new InvalidDataException("Launcher release asset size is invalid.");
+        string? digest = ArtifactCache.ApiDigest(asset);
+        string? checksumUrl = null;
+        if (digest == null)
+        {
+            var checksums = assets.Where(a => a.GetProperty("name").GetString() == AssetName + ".sha256").ToArray();
+            if (checksums.Length != 1) throw new InvalidDataException("Launcher release has no SHA-256 digest or checksum file.");
+            checksumUrl = AssetUrl(checksums[0], tag, AssetName + ".sha256");
+        }
+        return new Release(version, AssetUrl(asset, tag, AssetName), size, digest, checksumUrl);
+    }
+
     // This task catches its own failures and is not cancelled by failed game preparation.
     public async Task CheckAsync()
     {
@@ -68,58 +95,26 @@ public sealed class LauncherUpdater : IDisposable
             }
             log("Checking for a newer SCPSL-ModLaunch release...");
             var cache = new ArtifactCache(http, log);
-            string json;
-            try { json = await cache.GetTextAsync($"https://api.github.com/repos/{Repository}/releases/latest", budget.Token); }
+            Release? release;
+            try { release = await FindUpdateAsync(cache, currentVersion, budget.Token); }
             catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
             {
                 log("No launcher release is published yet; continuing with this version.");
                 return;
             }
-            using var release = JsonDocument.Parse(json);
-            var document = release.RootElement;
-            if (document.GetProperty("draft").GetBoolean() || document.GetProperty("prerelease").GetBoolean()) return;
-            string tag = document.GetProperty("tag_name").GetString() ?? "";
-            if (!TryReleaseVersion(tag, out var version))
-            {
-                log("The latest launcher release has an unsupported version tag; skipping it.");
-                return;
-            }
-            if (version <= currentVersion)
+            if (release == null)
             {
                 log("The launcher is already current; no newer stable release is available.");
                 return;
             }
+            var (version, url, size, digest, checksumUrl) = release;
             if (pending is not null && version <= ParseVersion(pending.Version)) return;
-            var assets = document.GetProperty("assets").EnumerateArray().ToArray();
-            var matches = assets.Where(asset => asset.GetProperty("name").GetString() == AssetName).ToArray();
-            if (matches.Length != 1)
-            {
-                log($"The latest release does not contain exactly one {AssetName}; continuing with this version.");
-                return;
-            }
-            var asset = matches[0];
-            long size = asset.GetProperty("size").GetInt64();
-            if (size <= 0 || size > MaximumExecutableBytes) throw new InvalidDataException("Launcher release asset size is invalid.");
-            string url = AssetUrl(asset, tag, AssetName);
-            string? digest = null;
-            if (asset.TryGetProperty("digest", out var value) && value.ValueKind == JsonValueKind.String &&
-                value.GetString() is { } text && text.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)) digest = text[7..];
-            if (!ArtifactCache.IsHash(digest))
-            {
-                var checksums = assets.Where(a => a.GetProperty("name").GetString() == AssetName + ".sha256").ToArray();
-                if (checksums.Length != 1) throw new InvalidDataException("Launcher release has no SHA-256 digest or checksum file.");
-                string checksum = await cache.GetTextAsync(AssetUrl(checksums[0], tag, AssetName + ".sha256"), budget.Token);
-                var fields = checksum.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-                if (fields.Length is < 1 or > 2 || !ArtifactCache.IsHash(fields[0]) ||
-                    (fields.Length == 2 && fields[1].TrimStart('*') != AssetName))
-                    throw new InvalidDataException("Invalid launcher checksum file.");
-                digest = fields[0];
-            }
-            string payload = Payload(digest!);
-            await cache.DownloadAsync(url, payload, digest!, false, budget.Token, MaximumExecutableBytes);
+            digest ??= ArtifactCache.ParseChecksum(await cache.GetTextAsync(checksumUrl!, budget.Token), AssetName);
+            string payload = Payload(digest);
+            await cache.DownloadAsync(url, payload, digest, false, budget.Token, MaximumExecutableBytes);
             if (new FileInfo(payload).Length != size) throw new InvalidDataException("Launcher release asset length does not match its manifest.");
             validateExecutable(payload, version);
-            FileOps.WriteJson(StatePath, new PendingLauncherUpdate { Version = version.ToString(), Sha256 = digest! });
+            FileOps.WriteJson(StatePath, new PendingLauncherUpdate { Version = version.ToString(), Sha256 = digest });
             log($"SCPSL-ModLaunch {DisplayVersion(version)} is downloaded and will be installed for the next launch.");
         }
         catch (Exception ex) when (Recoverable(ex)) { log("Launcher update check skipped: " + ex.Message); }

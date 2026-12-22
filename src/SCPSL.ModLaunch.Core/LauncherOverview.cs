@@ -185,7 +185,9 @@ public static class LauncherInspection
             var metadata = pe.GetMetadataReader();
             if (!metadata.IsAssembly) return "Unknown";
             Version version = metadata.GetAssemblyDefinition().Version;
-            return version.Revision == 0 ? version.ToString(3) : version.ToString();
+            string number = version.Revision == 0 ? version.ToString(3) : version.ToString();
+            return ModAssemblyMetadata.ReadAssemblyMetadata(metadata, "MelonLoader.Distribution") == "SL"
+                ? number + "-SL" : number;
         }
         catch (BadImageFormatException) { return "Unknown"; }
     }

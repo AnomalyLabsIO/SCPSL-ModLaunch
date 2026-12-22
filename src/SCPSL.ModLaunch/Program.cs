@@ -58,26 +58,39 @@ internal static class Program
     {
         string root = LauncherInstallation.ResolveGameDirectory(executable);
         GuiLaunchAction? action;
-        bool checkForUpdates;
+        LoaderMode loader;
         bool? enableFastResources;
         using (var directoryLock = new DirectoryLock(root))
         {
-            using var window = new LauncherWindow(root);
+            using var window = new LauncherWindow(root, CanUpdateLauncher(root, executable));
             Application.Run(window);
             action = window.SelectedAction;
-            checkForUpdates = window.CheckForUpdates;
+            loader = window.SelectedLoader;
             enableFastResources = window.EnableFastResources;
         }
         if (action is null) return 0;
         var start = new ProcessStartInfo(executable) { WorkingDirectory = root, UseShellExecute = false };
         foreach (string argument in GuiLaunchActions.ArgumentsFor(action.Value)) start.ArgumentList.Add(argument);
-        if (action != GuiLaunchAction.Restore)
-            start.ArgumentList.Add(checkForUpdates ? "--modlaunch-check-updates" : "--modlaunch-no-check-updates");
-        if (action == GuiLaunchAction.Launch && enableFastResources.HasValue)
-            start.ArgumentList.Add(enableFastResources.Value ? "--modlaunch-fast-resources" : "--modlaunch-no-fast-resources");
+        if (action is GuiLaunchAction.Launch or GuiLaunchAction.UpdateAndLaunch)
+        {
+            start.ArgumentList.Add(loader == LoaderMode.Standalone ? "--modlaunch-loader=standalone" : "--modlaunch-loader=upstream");
+            if (enableFastResources.HasValue)
+                start.ArgumentList.Add(enableFastResources.Value ? "--modlaunch-fast-resources" : "--modlaunch-no-fast-resources");
+        }
         start.Environment[GuiAction] = executable;
         using var process = Process.Start(start) ?? throw new IOException("Could not start the selected launcher action.");
         return 0;
+    }
+
+    private static bool CanUpdateLauncher(string root, string executable) =>
+        string.Equals(executable, FileOps.SafePath(root, LauncherInstallation.ExecutableName), StringComparison.OrdinalIgnoreCase);
+
+    internal static HttpClient CreateClient(TimeSpan timeout)
+    {
+        var http = new HttpClient { Timeout = timeout };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("SCPSL-ModLaunch/" + typeof(Program).Assembly.GetName().Version!.ToString(3));
+        http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        return http;
     }
 
     private static async Task<int> RunCliAsync(string[] args, bool interactiveConsole, bool guiAction)
@@ -112,9 +125,7 @@ internal static class Program
                 var launcherVersion = Assembly.GetExecutingAssembly().GetName().Version!;
                 Log($"SCPSL-ModLaunch {launcherVersion.ToString(launcherVersion.Revision > 0 ? 4 : 3)}");
                 var resources = new FastResources(root, Log);
-                using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
-                http.DefaultRequestHeaders.UserAgent.ParseAdd("SCPSL-ModLaunch/" + launcherVersion.ToString(3));
-                http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+                using var http = CreateClient(Timeout.InfiniteTimeSpan);
                 var tools = new PersistentTools(cache, http, Log);
                 if (arguments.ManualRestore)
                 {
@@ -132,11 +143,13 @@ internal static class Program
                     return 0;
                 }
 
-                var settings = ModLaunchSettings.Load(root);
-                bool checkForUpdates = arguments.CheckForUpdates ?? settings.CheckForUpdates;
+                var mode = arguments.Loader ?? ModLaunchSettings.Load(root).LoaderMode;
+                if (mode == LoaderMode.Upstream && arguments.EnableFastResources == true)
+                    throw new ArgumentException("FastResources requires New MelonLoader.");
+                Log($"Loader: {mode}. Updates: {arguments.Updates}.");
                 var installation = new PersistentInstallation(root, tools, executable, Log);
                 await installation.PrepareAsync(arguments.Patch, createBackup: !arguments.Patch || arguments.ManualBackup,
-                    checkForUpdates, conflict => Confirm("ModPatch update conflict",
+                    mode, arguments.Updates, conflict => Confirm("ModPatch update conflict",
                         "Replace these locally changed tools with the upstream versions?\n\n" + conflict,
                         "UPDATE", fromGui, interactiveConsole), cancellation.Token);
                 if (arguments.Patch)
@@ -145,7 +158,7 @@ internal static class Program
                     return 0;
                 }
                 LauncherUpdater? updater = null;
-                if (checkForUpdates && string.Equals(executable, FileOps.SafePath(root, LauncherInstallation.ExecutableName), StringComparison.OrdinalIgnoreCase))
+                if (arguments.Updates == UpdatePolicy.Update && CanUpdateLauncher(root, executable))
                 {
                     try { updater = new LauncherUpdater(root, executable, launcherVersion, Log); }
                     catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)
@@ -153,12 +166,13 @@ internal static class Program
                 }
                 using (updater)
                 {
+                    if (updater != null) await updater.CheckAsync();
                     cancellation.Token.ThrowIfCancellationRequested();
                     backup.EnsureIdle();
-                    bool preloadWind = await resources.PrepareLaunchAsync(arguments.EnableFastResources, cancellation.Token);
+                    bool preloadWind = mode == LoaderMode.Standalone && await resources.PrepareLaunchAsync(arguments.EnableFastResources, cancellation.Token);
                     cancellation.Token.ThrowIfCancellationRequested();
                     var start = GameArguments.StartInfo(root, HostRuntime.Resolve().DotnetRoot, arguments.GameArguments, preloadWind);
-                    backup.VerifyLaunch(Log);
+                    backup.VerifyLaunch(Log, mode);
                     using var game = Process.Start(start)
                         ?? throw new IOException("SCP:SL could not be started.");
                     gameStarted = true;
@@ -166,11 +180,7 @@ internal static class Program
                     await game.WaitForExitAsync(CancellationToken.None);
                     Log($"SCP:SL exited with code {game.ExitCode}.");
                     gameStarted = false;
-                    if (updater != null)
-                    {
-                        await updater.CheckAsync();
-                        updater.TryApplyPending();
-                    }
+                    updater?.TryApplyPending();
                 }
                 return 0;
             }

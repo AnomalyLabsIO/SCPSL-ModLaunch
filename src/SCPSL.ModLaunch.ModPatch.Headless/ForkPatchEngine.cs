@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using SCPSL.ModLaunch.Core;
 using SCPSL.ModLaunch.Core.Provisioning;
 
@@ -15,7 +14,7 @@ internal static class ForkPatchEngine
         IReadOnlyDictionary<string, string> VerifiedFiles);
 
     internal sealed record LivePatch(string ToolDirectory, string ReceiptPath, string ModPatchVersion, string PatchInfoSha256,
-        string OriginalMetadata, string PlayerPath, string PlayerSha256);
+        string OriginalMetadata, string PlayerPath, string PlayerSha256, LoaderMode Mode = LoaderMode.Standalone);
 
     internal static async Task<Prepared> PrepareAsync(string stage, string manifestPath, string revision,
         LivePatch? live = null)
@@ -42,12 +41,16 @@ internal static class ForkPatchEngine
         using var manifestInput = new StreamReader(manifestFile, leaveOpen: true);
         using var manifest = JsonDocument.Parse(await manifestInput.ReadToEndAsync(),
             new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
-        string unity = ReadUnityVersion(Path.Combine(stage, "UnityPlayer.dll"));
+        string unity = ModPatchBundle.UnityVersion(FileVersionInfo.GetVersionInfo(Path.Combine(stage, "UnityPlayer.dll")).ProductVersion);
+        bool upstream = live?.Mode == LoaderMode.Upstream;
+        bool preserve = live?.Mode == LoaderMode.Standalone;
         string launcher = live?.PlayerPath ?? StockLauncher(root, manifest.RootElement, unity, revision, bundle);
         using var player = File.OpenRead(launcher);
         string launcherHash = ModdingPackage.VerifyPlayer(player);
         if (live != null && !FileOps.HashEquals(launcherHash, live.PlayerSha256))
             throw new InvalidDataException("The staged player changed before patching.");
+        if (upstream && !FileOps.HashEquals(launcherHash, bundle.CleanPlayer(root, unity).Sha256))
+            throw new InvalidDataException("The staged player does not match the selected ModPatch clean launcher.");
         var originals = new[] { "SCPSL.exe", "GameAssembly.dll", "UnityPlayer.dll", "SCPSL_Data/il2cpp_data/Metadata/global-metadata.dat", GameFileContract.BundleVersionPath }
             .ToDictionary(path => path, path => FileOps.Hash(FileOps.SafePath(stage, path)), StringComparer.OrdinalIgnoreCase);
         bool samePlayer = FileOps.HashEquals(launcherHash, originals["SCPSL.exe"]);
@@ -66,10 +69,11 @@ internal static class ForkPatchEngine
             ? ["--patch-only"] : ["--clean-launcher", launcher];
         await ToolRunner.RunAsync(executable,
             ["patch", "--game-dir", stage, "--patch-info", manifestPath, .. playerArgs,
-             "--metadata-mode", "preserve", "--bundle-version-mode", live != null ? "preserve" : "correct", "--result", reportPath], stage, runtime.DotnetRoot,
+             "--metadata-mode", upstream ? "write" : "preserve", "--bundle-version-mode", preserve ? "preserve" : "correct", "--result", reportPath], stage, runtime.DotnetRoot,
             Console.WriteLine, TimeSpan.FromMinutes(10), CancellationToken.None);
         using var report = JsonDocument.Parse(File.ReadAllBytes(reportPath));
-        var result = ValidateResult(report.RootElement, manifest.RootElement, stage, unity, launcherHash, originals, preserveBundle: live != null);
+        var result = ValidateResult(report.RootElement, manifest.RootElement, stage, unity, launcherHash, originals,
+            preserve, upstream ? live!.OriginalMetadata : null);
         if (live != null)
         {
             string assembly = FileOps.SafePath(stage, "GameAssembly.dll");
@@ -114,12 +118,12 @@ internal static class ForkPatchEngine
     }
 
     internal static Prepared ValidateResult(JsonElement report, JsonElement manifest, string stage, string unity,
-        string launcherHash, IReadOnlyDictionary<string, string> originals, bool preserveBundle = false)
+        string launcherHash, IReadOnlyDictionary<string, string> originals, bool preserveBundle = false, string? originalMetadata = null)
     {
         if (report.GetProperty("schemaVersion").GetInt32() != 1 || !report.GetProperty("success").GetBoolean() ||
             report.GetProperty("exitCode").GetInt32() != 0 || report.GetProperty("command").GetString() != "patch" ||
             report.GetProperty("stage").GetString() != "complete" ||
-            ReadString(report, "metadataMode") != "preserve" ||
+            ReadString(report, "metadataMode") != (originalMetadata == null ? "preserve" : "write") ||
             report.GetProperty("unityVersion").GetString() != unity || report.GetProperty("warnings").GetArrayLength() != 0 ||
             report.GetProperty("error").ValueKind != JsonValueKind.Null)
             throw new InvalidDataException("ModPatch returned an incomplete, incompatible, or unsuccessful result.");
@@ -135,7 +139,7 @@ internal static class ForkPatchEngine
         int index = report.GetProperty("profileIndex").GetInt32();
         if (index < 0 || index >= targets.Length) throw new InvalidDataException("ModPatch returned an invalid profile index.");
         var target = targets[index];
-        if (!IsIl2CppProfile(target) ||
+        if (!ModPatchBundle.IsIl2CppProfile(target) ||
             !preserveBundle && ModPatchBundle.LauncherPath(target.GetProperty("cleanLauncherPath").GetString()!).Split('/')[1] != unity ||
             target.GetProperty("metadataVersion").GetInt32() != report.GetProperty("metadataVersion").GetInt32())
             throw new InvalidDataException("ModPatch selected a profile for another Unity or metadata version.");
@@ -175,7 +179,8 @@ internal static class ForkPatchEngine
             string absolute = Path.GetFullPath(file.GetProperty("path").GetString()!);
             string relative = Path.GetRelativePath(stage, absolute).Replace('\\', '/');
             if ((relative is not "SCPSL.exe" and not "GameAssembly.dll" &&
-                (preserveBundle || relative != GameFileContract.BundleVersionPath)) || !changed.Add(relative) ||
+                (preserveBundle || relative != GameFileContract.BundleVersionPath) &&
+                (originalMetadata == null || relative != SessionTransaction.RuntimeMetadataPath)) || !changed.Add(relative) ||
                 !FileOps.SafePath(stage, relative).Equals(absolute, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(file.GetProperty("beforeSha256").GetString(), originals[relative], StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(file.GetProperty("afterSha256").GetString(), FileOps.Hash(absolute), StringComparison.OrdinalIgnoreCase) ||
@@ -183,8 +188,11 @@ internal static class ForkPatchEngine
                 throw new InvalidDataException($"ModPatch reported an unexpected or unverified file change: {relative}.");
             verified[relative] = file.GetProperty("afterSha256").GetString()!;
         }
-        bool replacePlayer = !preserveBundle || !FileOps.HashEquals(originals["SCPSL.exe"], launcherHash);
+        bool replacePlayer = !FileOps.HashEquals(originals["SCPSL.exe"], launcherHash);
+        bool metadataChanged = originalMetadata != null && GameFileContract.VerifyMetadata(stage, originalMetadata,
+            originals[SessionTransaction.RuntimeMetadataPath], target.GetProperty("metadataVersion").GetInt32());
         if (changed.Contains("SCPSL.exe") != replacePlayer || !changed.Contains("GameAssembly.dll") ||
+            changed.Contains(SessionTransaction.RuntimeMetadataPath) != metadataChanged ||
             changed.Contains(GameFileContract.BundleVersionPath) != (bundleVersion?.Status == "applied") ||
             !FileOps.Hash(Path.Combine(stage, "SCPSL.exe")).Equals(launcherHash, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("ModPatch did not produce all expected game outputs.");
@@ -201,15 +209,10 @@ internal static class ForkPatchEngine
     // The retired staged "prepare" command still uses the stock launcher and correction contract.
     private static string StockLauncher(string root, JsonElement manifest, string unity, string revision, ModPatchBundle bundle)
     {
-        var targets = manifest.GetProperty("versionRanges").EnumerateArray().ToArray();
-        var launcherPaths = targets.Where(IsIl2CppProfile)
-            .Select(profile => ModPatchBundle.LauncherPath(profile.GetProperty("cleanLauncherPath").GetString()!))
-            .Where(path => path.Split('/')[1] == unity).Distinct(StringComparer.Ordinal).ToArray();
-        if (launcherPaths.Length != 1) throw new InvalidDataException($"No unambiguous clean launcher for Unity {unity} in the pattern manifest.");
+        string relative = ModPatchBundle.SelectLauncher(manifest, unity);
         string launcher;
         if (revision.StartsWith("bundled-", StringComparison.Ordinal))
         {
-            string relative = launcherPaths[0];
             if (!bundle.Files.Any(file => file.RelativePath == relative))
                 throw new InvalidDataException($"The bundled pattern resources lack a clean launcher for Unity {unity}.");
             launcher = FileOps.SafePath(root, relative);
@@ -218,8 +221,8 @@ internal static class ForkPatchEngine
         {
             if (revision.Length != 40 || !revision.All(Uri.IsHexDigit)) throw new InvalidDataException("Invalid pattern revision.");
             string? pinned = bundle.SourceRevision == revision ?
-                bundle.Files.FirstOrDefault(file => file.RelativePath == launcherPaths[0])?.Sha256 : null;
-            launcher = ToolDownloads.Download($"https://raw.githubusercontent.com/{ModPatchBundle.Repository}/{revision}/Shared_Files/{launcherPaths[0]}", pinned);
+                bundle.Files.FirstOrDefault(file => file.RelativePath == relative)?.Sha256 : null;
+            launcher = ToolDownloads.Download($"https://raw.githubusercontent.com/{ModPatchBundle.Repository}/{revision}/Shared_Files/{relative}", pinned);
         }
         return launcher;
     }
@@ -252,13 +255,4 @@ internal static class ForkPatchEngine
     private static string? ReadString(JsonElement value, string name) =>
         value.TryGetProperty(name, out var property) && property.ValueKind == JsonValueKind.String ? property.GetString() : null;
 
-    private static string ReadUnityVersion(string path)
-    {
-        string value = Regex.Match(FileVersionInfo.GetVersionInfo(path).ProductVersion ?? "", @"^\d+\.\d+\.\d+(?:[abfp]\d+|\.\d+)?(?=$|[^0-9A-Za-z.])").Value;
-        return value.Length > 0 ? value : throw new InvalidDataException("UnityPlayer.dll has no supported Unity identity.");
-    }
-
-    private static bool IsIl2CppProfile(JsonElement profile) =>
-        !profile.TryGetProperty("backend", out var backend) || backend.ValueKind == JsonValueKind.Null ||
-        string.Equals(backend.GetString(), "il2cpp", StringComparison.OrdinalIgnoreCase);
 }

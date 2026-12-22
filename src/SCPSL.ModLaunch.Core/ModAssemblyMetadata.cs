@@ -77,6 +77,27 @@ public sealed record ModAssemblyMetadata
         catch (BadImageFormatException) { return Empty; }
     }
 
+    internal static string? ReadAssemblyMetadata(MetadataReader metadata, string key)
+    {
+        foreach (var handle in metadata.GetAssemblyDefinition().GetCustomAttributes())
+        {
+            try
+            {
+                var attribute = metadata.GetCustomAttribute(handle);
+                if (GetAttributeType(metadata, attribute.Constructor) != ("System.Reflection", "AssemblyMetadataAttribute"))
+                    continue;
+                var args = attribute.DecodeValue(AttributeTypeProvider.Instance).FixedArguments;
+                if (args.Length == 2 && args[0].Value is string name && name == key)
+                    return args[1].Value as string;
+            }
+            catch (BadImageFormatException)
+            {
+                // A malformed optional label should not hide the numeric assembly version.
+            }
+        }
+        return null;
+    }
+
     private static bool MatchesGameVersion(string expression, Version current)
     {
         var versionText = expression.AsSpan().Trim();

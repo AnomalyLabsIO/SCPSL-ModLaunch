@@ -38,9 +38,12 @@ internal sealed class LauncherWindow : Form
         Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true, FullRowSelect = true, MultiSelect = false,
         HeaderStyle = ColumnHeaderStyle.Nonclickable, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Detected MelonLoader mods"
     };
-    private readonly CheckBox checkUpdates = new() { Text = "Check for updates", Checked = true, AutoSize = true, FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat, UseVisualStyleBackColor = SystemInformation.HighContrast, Margin = new Padding(0, 10, 0, 14) };
-    private readonly CheckBox fastResources = new() { Text = "FastResources", AutoSize = true, Margin = new Padding(22, 10, 0, 14) };
+    private readonly ThemeCheckBox newMelonLoader = new() { Text = "New MelonLoader", Checked = true, AutoSize = true, Margin = new Padding(0, 10, 0, 14) };
+    private readonly ThemeCheckBox fastResources = new() { Text = "FastResources", AutoSize = true, Margin = new Padding(22, 10, 0, 14) };
     private readonly ThemeButton launch = ActionButton("Launch", "Launch game");
+    private readonly UpdateButton update = new() { Size = new Size(40, 40), Margin = Padding.Empty, Anchor = AnchorStyles.Left };
+    private readonly Version? updateVersion;
+    private CancellationTokenSource? probe;
     private readonly Button copy = ActionButton("Copy game files...", "Copy game files...");
     private readonly Button unpatch = ActionButton("Unpatch", "Unpatch");
     private readonly string settingsError = "";
@@ -53,24 +56,26 @@ internal sealed class LauncherWindow : Form
     private bool modListAvailable;
 
     internal GuiLaunchAction? SelectedAction { get; private set; }
-    internal bool CheckForUpdates => checkUpdates.Checked;
-    internal bool? EnableFastResources => fastResources.Checked == FastResources.IsEnabled(root) ? null : fastResources.Checked;
+    internal LoaderMode SelectedLoader => newMelonLoader.Checked ? LoaderMode.Standalone : LoaderMode.Upstream;
+    internal bool? EnableFastResources => !newMelonLoader.Checked || fastResources.Checked == FastResources.IsEnabled(root)
+        ? null : fastResources.Checked;
 
-    internal LauncherWindow(string root)
+    internal LauncherWindow(string root, bool canUpdateLauncher)
     {
         this.root = root;
+        updateVersion = canUpdateLauncher ? typeof(LauncherWindow).Assembly.GetName().Version : null;
         theme = LauncherThemePreferences.Load(root);
         bool preferFastResources = false;
         try
         {
             var settings = ModLaunchSettings.Load(root);
-            checkUpdates.Checked = settings.CheckForUpdates;
+            newMelonLoader.Checked = settings.LoaderMode == LoaderMode.Standalone;
             preferFastResources = settings.EnableFastResources;
-            fastResources.Checked = FastResources.GetLaunchSelection(root, preferFastResources).Checked;
+            ApplyLoaderSelection();
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
         {
-            fastResources.Enabled = checkUpdates.Enabled = false;
+            fastResources.Enabled = newMelonLoader.Enabled = false;
             fastResources.Checked = FastResources.IsEnabled(root);
             settingsError = details.Text = "Cannot read launcher settings. " + ex.Message;
             details.Visible = true;
@@ -82,7 +87,8 @@ internal sealed class LauncherWindow : Form
         launch.Font = emphasisFont;
         launch.MinimumSize = new Size(112, 40);
         launch.TextImageRelation = TextImageRelation.ImageBeforeText;
-        launch.AccessibleDescription = "Start SCP: Secret Laboratory with mods. Main launcher action.";
+        launch.AccessibleDescription = "Start with the selected loader and repair missing components.";
+        toolTip.SetToolTip(launch, launch.AccessibleDescription);
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(612, 570);
         ClientSize = new Size(596, 600);
@@ -112,11 +118,13 @@ internal sealed class LauncherWindow : Form
         layout.Controls.Add(modCount, 0, 3);
         foreach (var column in ModColumns) mods.Columns.Add(column.Header, column.Width);
         layout.Controls.Add(mods, 0, 4);
-        toolTip.SetToolTip(fastResources, "On Launch, enable or restore background audio loading. Changes affect all starts of this game copy.");
+        toolTip.SetToolTip(newMelonLoader, "Use the standalone loader and SCPSL.Modding. Clear to troubleshoot with upstream MelonLoader and the clean ModPatch player.");
+        toolTip.SetToolTip(fastResources, "Enable background audio loading with New MelonLoader. Switching to upstream restores original audio files.");
         var options = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
-        options.Controls.AddRange([checkUpdates, fastResources]);
+        options.Controls.AddRange([newMelonLoader, fastResources]);
         layout.Controls.Add(options, 0, 5);
-        var actions = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
+        var actions = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, Margin = Padding.Empty };
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -124,8 +132,9 @@ internal sealed class LauncherWindow : Form
         copy.Anchor = unpatch.Anchor = AnchorStyles.Right;
         unpatch.Margin = Padding.Empty;
         actions.Controls.Add(launch, 0, 0);
-        actions.Controls.Add(copy, 1, 0);
-        actions.Controls.Add(unpatch, 2, 0);
+        actions.Controls.Add(update, 1, 0);
+        actions.Controls.Add(copy, 2, 0);
+        actions.Controls.Add(unpatch, 3, 0);
         layout.Controls.Add(actions, 0, 6);
         // Keep the existing initial keyboard focus; the theme button remains reachable with Tab.
         header.TabIndex = layout.Controls.Count;
@@ -136,29 +145,42 @@ internal sealed class LauncherWindow : Form
         launch.EnabledChanged += (_, _) => ApplyLaunchStyle();
         DpiChanged += (_, _) => ApplyLaunchStyle();
         launch.Click += (_, _) => SelectAction(GuiLaunchAction.Launch);
+        update.Click += (_, _) => SelectAction(GuiLaunchAction.UpdateAndLaunch);
         unpatch.Click += (_, _) => SelectAction(GuiLaunchAction.Restore);
         copy.Click += async (_, _) =>
         {
-            if (GameCopyWindow.ChooseAndCopy(root, this) && fastResources.Enabled)
-                fastResources.Checked = FastResources.GetLaunchSelection(root, preferFastResources).Checked;
+            probe?.Cancel();
+            if (GameCopyWindow.ChooseAndCopy(root, this) && newMelonLoader.Enabled) ApplyLoaderSelection();
             await RefreshAsync();
         };
-        checkUpdates.Click += (_, _) => SavePreference(checkUpdates);
+        newMelonLoader.Click += (_, _) =>
+        {
+            if (!SavePreference(newMelonLoader)) return;
+            ApplyLoaderSelection();
+            _ = ProbeAsync();
+        };
         fastResources.Click += (_, _) => SavePreference(fastResources);
-        void SavePreference(CheckBox option)
+        void ApplyLoaderSelection()
+        {
+            fastResources.Enabled = newMelonLoader.Checked;
+            fastResources.Checked = newMelonLoader.Checked && FastResources.GetLaunchSelection(root, preferFastResources).Checked;
+        }
+        bool SavePreference(CheckBox option)
         {
             try
             {
                 var settings = ModLaunchSettings.Load(root);
-                if (option == checkUpdates) settings.CheckForUpdates = option.Checked;
+                if (option == newMelonLoader) settings.LoaderMode = SelectedLoader;
                 else settings.EnableFastResources = option.Checked;
                 settings.Save(root);
                 preferFastResources = settings.EnableFastResources;
+                return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
             {
                 option.Checked = !option.Checked;
                 MessageBox.Show(this, ex.Message, "Could not save launcher preference", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
             }
         }
         themeToggle.Click += (_, _) =>
@@ -201,6 +223,7 @@ internal sealed class LauncherWindow : Form
     {
         if (disposing)
         {
+            probe?.Cancel();
             toolTip.Dispose();
             var image = launch.Image;
             launch.Image = null;
@@ -261,8 +284,10 @@ internal sealed class LauncherWindow : Form
             mods.OwnerDraw = theme == LauncherTheme.Dark && !SystemInformation.HighContrast;
             foreach (ListViewItem item in mods.Items) ApplyCompatibilityStyle(item, palette);
             ApplyLaunchStyle();
-            fastResources.FlatStyle = checkUpdates.FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat;
-            fastResources.UseVisualStyleBackColor = checkUpdates.UseVisualStyleBackColor = SystemInformation.HighContrast;
+            fastResources.FlatStyle = newMelonLoader.FlatStyle = SystemInformation.HighContrast ? FlatStyle.Standard : FlatStyle.Flat;
+            fastResources.UseVisualStyleBackColor = newMelonLoader.UseVisualStyleBackColor = SystemInformation.HighContrast;
+            fastResources.DisabledTextColor = newMelonLoader.DisabledTextColor = palette.MutedText;
+            update.Palette = palette;
             themeToggle.ShowSun = theme == LauncherTheme.Dark;
             themeToggle.AccessibleName = themeToggle.ShowSun ? "Switch to light theme" : "Switch to dark theme";
             themeToggle.AccessibleDescription = "Change the launcher theme and remember the selection.";
@@ -350,10 +375,39 @@ internal sealed class LauncherWindow : Form
         previous?.Dispose();
     }
 
+    private async Task ProbeAsync()
+    {
+        probe?.Cancel();
+        using var request = new CancellationTokenSource();
+        probe = request;
+        var mode = SelectedLoader;
+        Display(new(UpdateState.Checking, "Checking for updates…"));
+        try
+        {
+            using var http = Program.CreateClient(TimeSpan.FromSeconds(12));
+            var status = await Task.Run(() => UpdateProbe.CheckAsync(root, mode, updateVersion, http, request.Token), request.Token);
+            Display(status);
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (Exception ex) { Display(new(UpdateState.Warning, "Could not check for updates. " + ex.Message)); }
+        finally { if (probe == request) probe = null; }
+
+        void Display(UpdateStatus status)
+        {
+            if (IsDisposed || request.IsCancellationRequested || probe != request) return;
+            update.SetState(status.State);
+            update.Enabled = launch.Enabled && status.State != UpdateState.Checking;
+            update.AccessibleName = "Update and launch";
+            update.AccessibleDescription = status.Details;
+            toolTip.SetToolTip(update, update.AccessibleName + Environment.NewLine + status.Details);
+        }
+    }
+
     private async Task RefreshAsync()
     {
         isPatched = modListAvailable = false;
         SetBusy(true);
+        _ = ProbeAsync();
         try
         {
             var overview = await Task.Run(() => LauncherInspection.InspectInstallation(root));
@@ -440,6 +494,7 @@ internal sealed class LauncherWindow : Form
         UseWaitCursor = value;
         mods.Enabled = !value && modListAvailable && !legacySession;
         launch.Enabled = !value && !legacySession;
+        update.Enabled = launch.Enabled && update.State != UpdateState.Checking;
         copy.Enabled = !value && !legacySession;
         unpatch.Enabled = !value && isPatched && !legacySession;
     }
@@ -452,6 +507,7 @@ internal sealed class LauncherWindow : Form
         try { GameProcessGuard.EnsureStopped(root); }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "Game is running", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
         SelectedAction = action;
+        probe?.Cancel();
         Close();
     }
 
@@ -460,6 +516,29 @@ internal sealed class LauncherWindow : Form
             Text = text, AutoSize = true, MinimumSize = new Size(80, 36),
             Padding = new Padding(10, 0, 10, 0), Margin = new Padding(0, 0, 8, 0), AccessibleName = accessible
         };
+
+    private sealed class ThemeCheckBox : CheckBox
+    {
+        internal Color DisabledTextColor { get; set; }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (Enabled || SystemInformation.HighContrast)
+            {
+                base.OnPaint(e);
+                return;
+            }
+            // The disabled flat-style renderer paints black on the dark background.
+            int side = LogicalToDeviceUnits(11), top = (Height - side) / 2;
+            var box = new Rectangle(0, top, side, side);
+            e.Graphics.Clear(BackColor);
+            ControlPaint.DrawBorder(e.Graphics, box, DisabledTextColor, ButtonBorderStyle.Solid);
+            if (Checked) ControlPaint.DrawMenuGlyph(e.Graphics, box, MenuGlyph.Checkmark, DisabledTextColor, BackColor);
+            var text = Rectangle.FromLTRB(LogicalToDeviceUnits(16), 0, Width, Height);
+            TextRenderer.DrawText(e.Graphics, Text, Font, text, DisabledTextColor,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        }
+    }
 
     private class ThemeButton : Button
     {
@@ -492,6 +571,73 @@ internal sealed class LauncherWindow : Form
             }
             TextRenderer.DrawText(e.Graphics, Text, Font, textBounds, DisabledTextColor,
                 alignment | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.HidePrefix);
+        }
+    }
+
+    private sealed class UpdateButton : ThemeButton
+    {
+        private readonly System.Windows.Forms.Timer spinner = new() { Interval = 40 };
+        internal UpdateState State { get; private set; }
+        internal ThemePalette Palette { get; set; } = ThemePalette.For(LauncherTheme.Dark);
+
+        internal UpdateButton() => spinner.Tick += (_, _) => Invalidate();
+
+        internal void SetState(UpdateState state)
+        {
+            State = state;
+            spinner.Enabled = state == UpdateState.Checking;
+            Invalidate();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) spinner.Dispose();
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Color color = !Enabled ? DisabledTextColor : SystemInformation.HighContrast ? ForeColor : State switch
+            {
+                UpdateState.Current => Palette.Compatible,
+                UpdateState.Warning => Palette.Incompatible,
+                _ => Palette.Window.GetBrightness() < 0.5f ? Color.FromArgb(126, 181, 255) : Color.FromArgb(36, 86, 160)
+            };
+            var g = e.Graphics;
+            var saved = g.Save();
+            try
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.TranslateTransform(ClientSize.Width / 2f, ClientSize.Height / 2f);
+                float scale = Math.Min(ClientSize.Width, ClientSize.Height) / 40f;
+                g.ScaleTransform(scale, scale);
+                using var pen = new Pen(color, 2.3f)
+                {
+                    StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round,
+                    LineJoin = System.Drawing.Drawing2D.LineJoin.Round
+                };
+                switch (State)
+                {
+                    case UpdateState.Checking:
+                        g.DrawArc(pen, -9, -9, 18, 18, Environment.TickCount64 % 900 * 0.4f, 260);
+                        break;
+                    case UpdateState.Available:
+                        g.DrawLine(pen, 0, -10, 0, 4);
+                        g.DrawLines(pen, new Point[] { new(-6, -2), new(0, 4), new(6, -2) });
+                        g.DrawLines(pen, new Point[] { new(-9, 6), new(-9, 9), new(9, 9), new(9, 6) });
+                        break;
+                    case UpdateState.Warning:
+                        g.DrawPolygon(pen, new Point[] { new(0, -10), new(-11, 9), new(11, 9) });
+                        g.DrawLine(pen, 0, -3, 0, 1);
+                        g.DrawLine(pen, 0, 5, 0, 5.1f);
+                        break;
+                    case UpdateState.Current:
+                        g.DrawLines(pen, new Point[] { new(-9, 0), new(-3, 6), new(9, -6) });
+                        break;
+                }
+            }
+            finally { g.Restore(saved); }
         }
     }
 

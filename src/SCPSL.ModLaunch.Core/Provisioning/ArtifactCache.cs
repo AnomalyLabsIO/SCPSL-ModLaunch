@@ -106,12 +106,18 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
         return System.Text.Encoding.UTF8.GetString(memory.ToArray());
     }
 
+    internal static string? ApiDigest(JsonElement asset)
+    {
+        string? value = asset.TryGetProperty("digest", out var digest) ? digest.GetString() : null;
+        return value?.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) == true && IsHash(value[7..])
+            ? value[7..].ToUpperInvariant() : null;
+    }
+
     internal async Task<string> ReleaseDigestAsync(JsonElement asset, JsonElement[] assets, string url,
         CancellationToken ct, string? knownDigest = null)
     {
         string name = asset.GetProperty("name").GetString()!;
-        string? digest = asset.TryGetProperty("digest", out var value) ? value.GetString() : null;
-        digest = digest?.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) == true ? digest[7..] : null;
+        string? digest = ApiDigest(asset);
         // An unchanged API digest identifies the previously verified bytes.
         if ((digest == null || !FileOps.HashEquals(digest, knownDigest)) &&
             assets.Any(item => item.GetProperty("name").GetString() == name + ".sha256"))
@@ -170,7 +176,7 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
     }
 
     internal static string ExtractVerified(string zipPath, string destination, string? expectedHash = null,
-        Func<string, bool>? include = null)
+        Func<string, bool>? include = null, Func<string, string>? destinationName = null)
     {
         using var input = File.OpenRead(zipPath);
         string archiveHash = FileOps.Hash(input);
@@ -185,12 +191,13 @@ internal sealed class ArtifactCache(HttpClient http, Action<string> log)
         foreach (var (entry, relative) in entries)
         {
             if (include != null && !include(relative)) continue;
-            string target = SafePath(temporary, relative);
+            string output = destinationName?.Invoke(relative) ?? relative;
+            string target = SafePath(temporary, output);
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             entry.ExtractToFile(target);
             if (new FileInfo(target).Length != entry.Length)
                 throw new InvalidDataException($"Incomplete ZIP entry: {relative}.");
-            outputs.Add(new PreparedFile(relative, Hash(target)));
+            outputs.Add(new PreparedFile(output, Hash(target)));
         }
         if (outputs.Count == 0) throw new InvalidDataException("The ZIP archive is empty.");
         File.WriteAllText(SafePath(temporary, ".extracted.json"),

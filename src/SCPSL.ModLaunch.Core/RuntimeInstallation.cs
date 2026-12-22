@@ -8,19 +8,23 @@ namespace SCPSL.ModLaunch.Core;
 
 public sealed class RuntimeOwnership
 {
+    public LoaderMode Mode { get; set; }
     public int SchemaVersion { get; set; } = 1;
     public List<string> OwnedPaths { get; set; } = [];
     public string Fingerprint { get; set; } = "";
     // Before split updates, Fingerprint identified the Full archive for both components.
     public string? ModdingArchiveSha256 { get; set; }
+    // Upstream uses the official fingerprint plus one DLL from a separately updated fork archive.
+    public string? CompatibilityArchiveSha256 { get; set; }
     public List<PreparedFile> Files { get; set; } = [];
     public List<string>? InstalledPaths { get; set; }
 }
 
-internal readonly record struct RuntimeStatus(bool Loader, bool Tool)
+internal readonly record struct RuntimeStatus(bool Loader, bool Tool, bool Layer = true)
 {
-    internal bool Complete => Loader && Tool;
+    internal bool Complete => Loader && Tool && Layer;
     internal bool Includes(string path) => path == FastResources.Executable ? Tool :
+        path == RuntimeInstallation.CompatibilityLayer ? Layer :
         Loader && path.StartsWith("MelonLoader/", StringComparison.Ordinal);
 }
 
@@ -30,6 +34,7 @@ public static class RuntimeInstallation
     internal const string BootstrapPluginPath = "Plugins/SCPSL.ML.Bootstrap.dll";
     private const string GeneratedAssemblies = "MelonLoader/Il2CppAssemblies/";
     internal const string Bootstrap = "MelonLoader/net6/MelonLoader.Bootstrap.dll";
+    internal const string CompatibilityLayer = "MelonLoader/Dependencies/CompatibilityLayers/Northwood_SCPSL_Il2Cpp.dll";
     private const int DistributionSchema = 4;
     private static readonly string[] LegacyComponents = [BootstrapPluginPath, "SCPSL.Modding.Core.dll", "SCPSL.Modding.Patch.dll",
         ".modding/core/SCPSL.Modding.Core.dll", ".modding/patch/SCPSL.Modding.Patch.dll"];
@@ -37,14 +42,17 @@ public static class RuntimeInstallation
     private static readonly string[] RequiredRuntimePaths =
         ["MelonLoader/net6/MelonLoader.dll", "MelonLoader/net6/Il2CppInterop.Runtime.dll", "MelonLoader/net6/MelonLoader.runtimeconfig.json", "MelonLoader/net6/MelonLoader.deps.json"];
     private const string Generator = "MelonLoader/Dependencies/Il2CppAssemblyGenerator/Il2CppAssemblyGenerator";
+    internal static readonly string[] UpstreamLoaderPaths =
+    [
+        "MelonLoader/net6/MelonLoader.dll", "MelonLoader/net6/MelonLoader.NativeHost.dll",
+        "MelonLoader/net6/MelonLoader.runtimeconfig.json", "MelonLoader/net6/Il2CppInterop.Runtime.dll",
+        "MelonLoader/net6/MonoMod.RuntimeDetour.dll", "MelonLoader/Dependencies/SupportModules/Il2Cpp.dll",
+        Generator + ".dll", Generator + ".deps.json", "MelonLoader/Documentation/LICENSE.md", "MelonLoader/Documentation/NOTICE.txt"
+    ];
     internal static readonly string[] RequiredLoaderPaths =
     [
-        Bootstrap, "MelonLoader/net6/MelonLoader.dll", "MelonLoader/net6/MelonLoader.NativeHost.dll",
-        "MelonLoader/net6/MelonLoader.runtimeconfig.json", "MelonLoader/net6/Il2CppInterop.Runtime.dll",
-        "MelonLoader/net6/MonoMod.RuntimeDetour.dll", "MelonLoader/Dependencies/CompatibilityLayers/Northwood_SCPSL_Il2Cpp.dll",
-        "MelonLoader/Dependencies/SupportModules/Il2Cpp.dll", Generator + ".dll", Generator + ".exe",
-        Generator + ".runtimeconfig.json", Generator + ".deps.json", "MelonLoader/Documentation/LICENSE.md",
-        "MelonLoader/Documentation/NOTICE.txt"
+        Bootstrap, .. UpstreamLoaderPaths, CompatibilityLayer,
+        Generator + ".exe", Generator + ".runtimeconfig.json"
     ];
     internal static readonly string[] RequiredDistributionPaths = [FastResources.Executable, .. RequiredLoaderPaths];
 
@@ -62,9 +70,9 @@ public static class RuntimeInstallation
     public static void Preflight(string root, bool skipMelonLoader = false, bool allowBoundVersionProxy = false)
         => CheckConflicts(root, skipMelonLoader, allowBoundVersionProxy ? new HashSet<string> { "version.dll" } : null);
 
-    internal static void PreflightDistribution(string root, Action<string> log)
+    internal static void PreflightDistribution(string root, Action<string> log, bool allowProxy = false)
     {
-        CheckConflicts(root, false, null, adoptMelonLoader: true);
+        CheckConflicts(root, false, allowProxy ? new HashSet<string> { GameFileBackup.ProxyPath } : null, adoptMelonLoader: true);
         if (File.Exists(FileOps.SafePath(root, "MelonLoader")))
             throw new InvalidDataException("A file occupies the MelonLoader runtime directory.");
         var owner = ReadOwnership(root);
@@ -87,6 +95,11 @@ public static class RuntimeInstallation
         }
     }
 
+    internal static void RetireBootstrap(string root, Action<string> log)
+    {
+        if (ObserveRuntimeFile(RuntimePath(root, Bootstrap)) is { } hash) ArchiveFile(root, Bootstrap, hash, log);
+    }
+
     private static void CheckConflicts(string root, bool skipMelonLoader, IReadOnlySet<string>? allowedProxyPaths, bool adoptMelonLoader = false)
     {
         foreach (string proxy in ProxyNames)
@@ -105,28 +118,33 @@ public static class RuntimeInstallation
     internal static bool ValidatePersistentRuntime(string root, string fingerprint) =>
         CheckPersistentRuntime(root, fingerprint, fingerprint).Complete;
 
-    internal static RuntimeStatus CheckPersistentRuntime(string root, string loaderDigest, string moddingDigest,
-        IEnumerable<string>? expectedLoader = null)
+    internal static RuntimeStatus CheckPersistentRuntime(string root, string loaderDigest, string? moddingDigest,
+        IEnumerable<string>? expectedLoader = null, LoaderMode mode = LoaderMode.Standalone, string? compatibilityDigest = null)
     {
         var owner = ReadOwnership(root);
-        if (owner.SchemaVersion != DistributionSchema) return default;
+        if (owner.SchemaVersion != DistributionSchema || owner.Mode != mode) return default;
         var installed = owner.InstalledPaths?.ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (installed == null || installed.Count != owner.InstalledPaths!.Count) return default;
         var owned = owner.OwnedPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var identities = owner.Files.ToDictionary(file => file.RelativePath, StringComparer.OrdinalIgnoreCase);
-        bool tool = installed.Remove(FastResources.Executable) && !string.IsNullOrWhiteSpace(moddingDigest) &&
+        bool upstream = mode == LoaderMode.Upstream;
+        bool layer = upstream && installed.Remove(CompatibilityLayer) && ArtifactCache.IsHash(compatibilityDigest) &&
+            FileOps.HashEquals(owner.CompatibilityArchiveSha256, compatibilityDigest) && Matches(CompatibilityLayer);
+        bool tool = upstream ? !installed.Contains(FastResources.Executable) :
+            installed.Remove(FastResources.Executable) && !string.IsNullOrWhiteSpace(moddingDigest) &&
             (owner.ModdingArchiveSha256 ?? owner.Fingerprint) == moddingDigest && Matches(FastResources.Executable);
         bool loader = !string.IsNullOrWhiteSpace(loaderDigest) && owner.Fingerprint == loaderDigest &&
-            RequiredLoaderPaths.All(installed.Contains) && (expectedLoader == null || installed.SetEquals(expectedLoader)) &&
+            (upstream ? UpstreamLoaderPaths : RequiredLoaderPaths).All(installed.Contains) &&
+            (!upstream || !installed.Contains(Bootstrap)) && (expectedLoader == null || installed.SetEquals(expectedLoader)) &&
             installed.All(Matches);
-        return new(loader, tool);
+        return new(loader, tool, upstream ? layer : loader);
 
         bool Matches(string relative)
         {
             if (!IsDistributionPath(relative) || !owned.Contains(relative) ||
                 !identities.TryGetValue(relative, out var file)) return false;
             string path = RuntimePath(root, relative);
-            return File.Exists(path) && (relative == Bootstrap || FileOps.HashEquals(FileOps.Hash(path), file.Sha256));
+            return File.Exists(path) && (relative == Bootstrap ? new FileInfo(path).Length > 0 : FileOps.HashEquals(FileOps.Hash(path), file.Sha256));
         }
     }
 
@@ -142,11 +160,14 @@ public static class RuntimeInstallation
         => InstallFromStage(root, stage, files, fingerprint, delegateGeneration: false, log);
 
     internal static void InstallPersistentRuntime(string root, string stage, IReadOnlyList<PreparedFile> files, string fingerprint,
-        Action<string>? log = null, string? moddingDigest = null, RuntimeStatus reuse = default)
-        => InstallFromStage(root, stage, files, fingerprint, delegateGeneration: true, log, moddingDigest ?? fingerprint, reuse);
+        Action<string>? log = null, string? moddingDigest = null, RuntimeStatus reuse = default, LoaderMode mode = LoaderMode.Standalone,
+        string? compatibilityDigest = null)
+        => InstallFromStage(root, stage, files, fingerprint, delegateGeneration: true, log,
+            mode == LoaderMode.Upstream ? null : moddingDigest ?? fingerprint, reuse, mode, compatibilityDigest);
 
     private static void InstallFromStage(string root, string stage, IReadOnlyList<PreparedFile> files, string fingerprint,
-        bool delegateGeneration, Action<string>? log, string? moddingDigest = null, RuntimeStatus reuse = default)
+        bool delegateGeneration, Action<string>? log, string? moddingDigest = null, RuntimeStatus reuse = default,
+        LoaderMode mode = LoaderMode.Standalone, string? compatibilityDigest = null)
     {
         string marker = FileOps.SafePath(root, ".modlaunch/runtime-owner.json");
         RuntimeOwnership ownership = ReadOwnership(root);
@@ -179,19 +200,26 @@ public static class RuntimeInstallation
             string source = FileOps.SafePath(stage, file.SourcePath ?? file.RelativePath);
             if (!FileOps.HashEquals(FileOps.Hash(source), file.Sha256)) throw new InvalidDataException($"Corrupted prepared runtime: {file.RelativePath}");
         }
-        if (delegateGeneration && !RequiredDistributionPaths.All(incoming.ContainsKey))
+        bool upstream = mode == LoaderMode.Upstream;
+        if (delegateGeneration && (!(upstream ? UpstreamLoaderPaths : RequiredDistributionPaths).All(incoming.ContainsKey) ||
+            upstream && (incoming.ContainsKey(Bootstrap) || incoming.ContainsKey(FastResources.Executable) ||
+                !incoming.ContainsKey(CompatibilityLayer) || !ArtifactCache.IsHash(compatibilityDigest))))
             throw new InvalidDataException("The staged MelonLoader runtime is incomplete.");
 
         foreach (var (relative, hash) in displaced) PreserveRuntimeFile(root, relative, hash, log);
 
         bool sameFingerprint = ownership.Fingerprint == fingerprint;
+        if (delegateGeneration && ownership.Mode != mode)
+            InvalidateGeneration(root, log);
         // Claim paths before writes, retain old retirement identities, and mark complete only
         // after installation. A partial installation remains dormant and can be repaired.
         var merged = new Dictionary<string, PreparedFile>(previous, StringComparer.OrdinalIgnoreCase);
         foreach (var file in files) merged[file.RelativePath] = file with { SourcePath = null };
         ownership.SchemaVersion = delegateGeneration ? DistributionSchema : 2;
+        ownership.Mode = mode;
         ownership.Fingerprint = reuse.Loader ? fingerprint : "";
         ownership.ModdingArchiveSha256 = reuse.Tool ? moddingDigest : "";
+        ownership.CompatibilityArchiveSha256 = reuse.Layer ? compatibilityDigest : null;
         ownership.Files = merged.Values.ToList();
         ownership.OwnedPaths = owned.Union(incoming.Keys).OrderBy(x => x, StringComparer.Ordinal).ToList();
         FileOps.WriteJson(marker, ownership);
@@ -235,6 +263,7 @@ public static class RuntimeInstallation
         }
         ownership.Fingerprint = fingerprint;
         ownership.ModdingArchiveSha256 = moddingDigest;
+        ownership.CompatibilityArchiveSha256 = compatibilityDigest;
         ownership.InstalledPaths = incoming.Keys.OrderBy(x => x, StringComparer.Ordinal).ToList();
         FileOps.WriteJson(marker, ownership);
         foreach (string folder in new[] { "Mods", "Plugins", "UserData", "UserLibs" }) Directory.CreateDirectory(FileOps.SafePath(root, folder));
@@ -266,6 +295,23 @@ public static class RuntimeInstallation
     }
 
     public static bool IsMutable(string path) => path.Equals(GeneratorConfig, StringComparison.OrdinalIgnoreCase);
+
+    // The two generators can see the same GameAssembly hash. Keep their output list
+    // and user settings, but force the next generator to validate its own inputs.
+    private static void InvalidateGeneration(string root, Action<string>? log)
+    {
+        string path = RuntimePath(root, GeneratorConfig);
+        if (!File.Exists(path)) return;
+        string hash = FileOps.Hash(path);
+        PreserveRuntimeFile(root, GeneratorConfig, hash, log);
+        var config = TomlParser.ParseFile(path);
+        if (!config.TryGetValue("Il2CppAssemblyGenerator", out var value) || value is not TomlTable generator) return;
+        generator.PutValue("GameAssemblyHash", new TomlString(""));
+        if (generator.ContainsKey("ParserMetadataIdentity")) generator.PutValue("ParserMetadataIdentity", new TomlString(""));
+        RequireRuntimeObservation(path, hash);
+        FileOps.WriteBytes(path, Encoding.UTF8.GetBytes(config.SerializedValue));
+        log?.Invoke("Reset interop generation for the selected loader.");
+    }
 
     internal static bool IsGeneratedAssembly(string path) => path.StartsWith(GeneratedAssemblies, StringComparison.OrdinalIgnoreCase) ||
         path.Equals(GeneratedAssemblies.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
@@ -388,7 +434,7 @@ public static class RuntimeInstallation
     {
         string marker = FileOps.SafePath(root, ".modlaunch/runtime-owner.json");
         var owner = File.Exists(marker) ? FileOps.ReadJson<RuntimeOwnership>(marker) : new RuntimeOwnership();
-        if (owner.SchemaVersion is not (1 or 2 or 3 or DistributionSchema) || owner.OwnedPaths is null || owner.Files is null)
+        if (!Enum.IsDefined(owner.Mode) || owner.SchemaVersion is not (1 or 2 or 3 or DistributionSchema) || owner.OwnedPaths is null || owner.Files is null)
             throw new InvalidDataException("Unknown or incomplete runtime ownership format.");
         var ownedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string path in owner.OwnedPaths)

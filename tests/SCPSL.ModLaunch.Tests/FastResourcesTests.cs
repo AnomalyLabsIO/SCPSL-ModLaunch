@@ -200,7 +200,7 @@ public sealed class FastResourcesTests
     }
 
     [Fact]
-    public async Task StandaloneUnpatchWithoutLocalToolsFetchesOnlyMinimalWhenUpdatesAreEnabled()
+    public async Task StandaloneUnpatchWithoutLocalToolsFetchesOnlyMinimalWhenRepairIsAllowed()
     {
         using var game = Installed();
         using var feed = new ModdingFeed();
@@ -216,11 +216,10 @@ public sealed class FastResourcesTests
             File.Delete(receipt);
             return Task.FromResult("");
         }, () => Host(game));
-        new ModLaunchSettings { CheckForUpdates = false }.Save(game.Root);
-        await Assert.ThrowsAsync<IOException>(() => resources.UninstallAsync(default, tools));
+        await Assert.ThrowsAsync<IOException>(() => resources.UninstallAsync(default, tools, UpdatePolicy.Offline));
         Assert.True(File.Exists(receipt));
         Assert.Empty(feed.Requests);
-        new ModLaunchSettings { CheckForUpdates = true }.Save(game.Root);
+        new ModLaunchSettings { CheckForUpdates = false }.Save(game.Root);
         await resources.UninstallAsync(default, tools);
         Assert.False(File.Exists(receipt));
         Assert.EndsWith("/" + ModdingSource.Minimal, Assert.Single(feed.Requests.Where(url => url.EndsWith(".zip"))));
