@@ -17,11 +17,17 @@ public sealed class FastResources(string root, Action<string> log)
 
     public static bool IsEnabled(string root) => ReadReceiptEnabled(root) == true;
 
-    public static (bool Enabled, bool Checked) GetLaunchSelection(string root, bool preference)
+    public static bool? GetLaunchChange(string root, bool preference, bool? requested = null)
     {
+        // Explicit CLI commands can apply again or retry a failed restore.
+        if (requested.HasValue) return requested;
         // A disabled or unreadable receipt may represent an unfinished restore.
-        bool? enabled = ReadReceiptEnabled(root);
-        return (enabled == true, preference && enabled != false);
+        return ReadReceiptEnabled(root) switch
+        {
+            null when preference => true,
+            true when !preference => false,
+            _ => null
+        };
     }
 
     private static bool? ReadReceiptEnabled(string root)

@@ -13,6 +13,14 @@ public sealed record LaunchArguments(string[] GameArguments, bool ManualBackup =
     public bool SimulatePatchFailure { get; init; }
     public bool SimulateMissingLayer { get; init; }
 #endif
+    public LoaderMode ResolveLoader(ModLaunchSettings settings)
+    {
+        var mode = Loader ?? settings.LoaderMode;
+        if (mode == LoaderMode.Upstream && EnableFastResources == true)
+            throw new ArgumentException("FastResources requires standalone MelonLoader.");
+        return mode;
+    }
+
     public UpdatePolicy Updates => CheckForUpdates switch
     {
         true => UpdatePolicy.Update, false => UpdatePolicy.Offline, null => UpdatePolicy.Repair
@@ -64,16 +72,17 @@ public static class GameArguments
 #endif
         bool? checkForUpdates = null, fastResources = null;
         LoaderMode? loader = null;
-        foreach (string arg in args)
+        foreach (string token in args)
         {
             // Reserved for ModLaunch, even after the game argument separator.
-            if (arg == SkipPatch) continue;
-            if (arg == "--") launcherModeOptions = false;
+            if (token == SkipPatch) continue;
+            if (token == "--") launcherModeOptions = false;
             if (!launcherModeOptions)
             {
-                forwarded.Add(arg);
+                forwarded.Add(token);
                 continue;
             }
+            string arg = ExpandAlias(token);
             switch (arg)
             {
                 case "--modlaunch-cli" or "--modlaunch-gui": break;
@@ -129,6 +138,18 @@ public static class GameArguments
         return result;
     }
 
+    private static string ExpandAlias(string token)
+    {
+        int equals = token.IndexOf('=');
+        string name = equals < 0 ? token : token[..equals];
+        if (name is not ("--new-melonloader" or "--fast-resources")) return token;
+        if (equals < 0 || !bool.TryParse(token.AsSpan(equals + 1), out bool enabled))
+            throw new ArgumentException($"Use {name}=true or {name}=false.");
+        if (name == "--new-melonloader")
+            return enabled ? "--modlaunch-loader=standalone" : "--modlaunch-loader=upstream";
+        return enabled ? "--modlaunch-fast-resources" : "--modlaunch-no-fast-resources";
+    }
+
     public static ProcessStartInfo StartInfo(string gameDirectory, string dotnetRoot, IEnumerable<string> args,
         bool preloadWind = false, bool skipPatch = false)
     {
@@ -176,7 +197,8 @@ public static class GameArguments
 
 public sealed class PatchFallbackUnavailableException(string reason, Exception? inner = null)
     : IOException($"Runtime patching is unavailable. {reason}\n\n" +
-        "Reinstall the full SCPSL-ModLaunch package and select New MelonLoader (standalone).", inner);
+        "Reinstall the full SCPSL-ModLaunch package and use standalone MelonLoader. " +
+        "Set loaderMode to Standalone in .modlaunch/settings.json or launch with --new-melonloader=true.", inner);
 
 public static class LoaderConfig
 {

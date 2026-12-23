@@ -19,6 +19,22 @@ public sealed class LoaderCutoverTests
     private const LoaderMode Upstream = LoaderMode.Upstream;
 
     [Fact]
+    public void SavedUpstreamAllowsDormantAudioPreferenceButRejectsExplicitEnable()
+    {
+        using var game = new TestGame();
+        game.Write(".modlaunch/settings.json", """{"loaderMode":"Upstream","enableFastResources":true}"""u8.ToArray());
+        var settings = ModLaunchSettings.Load(game.Root);
+        Assert.Equal(Upstream, GameArguments.Parse(["--modlaunch-cli"]).ResolveLoader(settings));
+        Assert.Equal(Upstream, GameArguments.Parse(GuiLaunchActions.ArgumentsFor(GuiLaunchAction.Launch)).ResolveLoader(settings));
+        Assert.Throws<ArgumentException>(() => GameArguments.Parse(["--fast-resources=true"]).ResolveLoader(settings));
+        Assert.Equal(Standalone, GameArguments.Parse(["--new-melonloader=true"]).ResolveLoader(settings));
+        Assert.Equal(Upstream, settings.LoaderMode);
+        Assert.True(settings.EnableFastResources);
+        Assert.Equal(Upstream, GameArguments.Parse(["--new-melonloader=false", "--fast-resources=false"])
+            .ResolveLoader(new ModLaunchSettings()));
+    }
+
+    [Fact]
     public void ActionsKeepRepairsUpdatesAndOfflineUseSeparate()
     {
         Assert.Equal(UpdatePolicy.Repair, GameArguments.Parse(GuiLaunchActions.ArgumentsFor(GuiLaunchAction.Launch)).Updates);

@@ -10,18 +10,18 @@ public sealed class FastResourcesTests
     private const string Enabled = """{"enabled":true,"preloadWind":true}""";
 
     [Fact]
-    public void GuiDefaultsToApplyingFastResourcesAndRemembersAnOptOutPerCopy()
+    public void FastResourcesDefaultsToOnAndRemembersAnOptOutPerCopy()
     {
         using var game = new TestGame();
         using var other = new TestGame();
         game.Write(".modlaunch/settings.json", """{"checkForUpdates":false,"extra":42}"""u8.ToArray());
         var settings = ModLaunchSettings.Load(game.Root);
-        Assert.Equal((false, true), FastResources.GetLaunchSelection(game.Root, settings.EnableFastResources));
+        Assert.True(FastResources.GetLaunchChange(game.Root, settings.EnableFastResources));
         settings.EnableFastResources = false;
         settings.Save(game.Root);
 
         var saved = ModLaunchSettings.Load(game.Root);
-        Assert.Equal((false, false), FastResources.GetLaunchSelection(game.Root, saved.EnableFastResources));
+        Assert.Null(FastResources.GetLaunchChange(game.Root, saved.EnableFastResources));
         Assert.False(saved.CheckForUpdates);
         Assert.Equal(42, saved.OtherSettings!["extra"].GetInt32());
         Assert.True(ModLaunchSettings.Load(other.Root).EnableFastResources);
@@ -29,16 +29,52 @@ public sealed class FastResourcesTests
     }
 
     [Theory]
-    [InlineData("""{"Enabled":true}""", true, true, true)]
-    [InlineData("""{"Enabled":true}""", false, true, false)]
-    [InlineData("""{"Enabled":false}""", true, false, false)]
-    [InlineData("invalid", true, false, false)]
-    public void GuiRespectsActiveAndUnfinishedReceipts(string receipt, bool preference, bool enabled, bool selected)
+    [InlineData("""{"Enabled":true}""", true, null)]
+    [InlineData("""{"Enabled":true}""", false, false)]
+    [InlineData("""{"Enabled":false}""", true, null)]
+    [InlineData("""{"Enabled":false}""", false, null)]
+    [InlineData("invalid", true, null)]
+    public void SavedPreferenceRespectsActiveAndUnfinishedReceipts(string receipt, bool preference, bool? change)
     {
         using var game = new TestGame();
         game.Write(FastResources.Receipt, Encoding.UTF8.GetBytes(receipt));
-        Assert.Equal((enabled, selected), FastResources.GetLaunchSelection(game.Root, preference));
+        Assert.Equal(change, FastResources.GetLaunchChange(game.Root, preference));
+        Assert.False(FastResources.GetLaunchChange(game.Root, preference, requested: false));
         Assert.Equal(receipt, File.ReadAllText(Path.Combine(game.Root, FastResources.Receipt)));
+    }
+
+    [Fact]
+    public async Task GuiAndCliShareSettingsAndOverridesOnlyAffectOneInvocation()
+    {
+        using var game = Installed();
+        const string config = """{"loaderMode":"Standalone","enableFastResources":false,"extra":42}""";
+        game.Write(".modlaunch/settings.json", Encoding.UTF8.GetBytes(config));
+        var actions = new List<string>();
+        var resources = new FastResources(game.Root, _ => { }, (_, args, _, _, _, _, _) =>
+        {
+            string action = args.First();
+            actions.Add(action);
+            if (action == "apply") game.Write(FastResources.Receipt, """{"Enabled":true}"""u8.ToArray());
+            if (action == "restore") File.Delete(Path.Combine(game.Root, FastResources.Receipt));
+            return Task.FromResult(Enabled);
+        }, () => Host(game));
+
+        Task<bool> Launch(params string[] args)
+        {
+            var options = GameArguments.Parse(args);
+            var settings = ModLaunchSettings.Load(game.Root);
+            Assert.Equal(LoaderMode.Standalone, options.ResolveLoader(settings));
+            return resources.PrepareLaunchAsync(
+                FastResources.GetLaunchChange(game.Root, settings.EnableFastResources, options.EnableFastResources), default);
+        }
+
+        Assert.False(await Launch("--modlaunch-cli"));
+        Assert.True(await Launch("--fast-resources=true"));
+        Assert.False(await Launch(GuiLaunchActions.ArgumentsFor(GuiLaunchAction.UpdateAndLaunch)));
+        Assert.True(await Launch("--modlaunch-fast-resources"));
+        Assert.False(await Launch(GuiLaunchActions.ArgumentsFor(GuiLaunchAction.Launch)));
+        Assert.Equal(new[] { "apply", "refresh", "restore", "apply", "refresh", "restore" }, actions);
+        Assert.Equal(config, File.ReadAllText(Path.Combine(game.Root, ".modlaunch/settings.json")));
     }
 
     [Theory]
@@ -265,6 +301,7 @@ public sealed class FastResourcesTests
         Assert.Equal(new byte[] { 12, 34 }, File.ReadAllBytes(Path.Combine(game.Root, audio)));
         Assert.True(File.Exists(Path.Combine(game.Root, "new.file")));
         Assert.False(File.Exists(original));
+        Assert.True(FastResources.GetLaunchChange(game.Root, preference: true));
         Assert.Equal(receipt, File.ReadAllBytes(history));
         if (!damagedReceipt) Assert.Equal(new byte[] { 23 }, File.ReadAllBytes(Path.Combine(game.Root, FastResources.Executable)));
         Assert.Equal(0, await Copy(0));

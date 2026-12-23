@@ -58,25 +58,15 @@ internal static class Program
     {
         string root = LauncherInstallation.ResolveGameDirectory(executable);
         GuiLaunchAction? action;
-        LoaderMode loader;
-        bool? enableFastResources;
         using (var directoryLock = new DirectoryLock(root))
         {
             using var window = new LauncherWindow(root, CanUpdateLauncher(root, executable));
             Application.Run(window);
             action = window.SelectedAction;
-            loader = window.SelectedLoader;
-            enableFastResources = window.EnableFastResources;
         }
         if (action is null) return 0;
         var start = new ProcessStartInfo(executable) { WorkingDirectory = root, UseShellExecute = false };
         foreach (string argument in GuiLaunchActions.ArgumentsFor(action.Value)) start.ArgumentList.Add(argument);
-        if (action is GuiLaunchAction.Launch or GuiLaunchAction.UpdateAndLaunch)
-        {
-            start.ArgumentList.Add(loader == LoaderMode.Standalone ? "--modlaunch-loader=standalone" : "--modlaunch-loader=upstream");
-            if (enableFastResources.HasValue)
-                start.ArgumentList.Add(enableFastResources.Value ? "--modlaunch-fast-resources" : "--modlaunch-no-fast-resources");
-        }
         start.Environment[GuiAction] = executable;
         using var process = Process.Start(start) ?? throw new IOException("Could not start the selected launcher action.");
         return 0;
@@ -143,9 +133,8 @@ internal static class Program
                     return 0;
                 }
 
-                var mode = arguments.Loader ?? ModLaunchSettings.Load(root).LoaderMode;
-                if (mode == LoaderMode.Upstream && arguments.EnableFastResources == true)
-                    throw new ArgumentException("FastResources requires New MelonLoader.");
+                var settings = ModLaunchSettings.Load(root);
+                var mode = arguments.ResolveLoader(settings);
                 Log($"Loader: {mode}. Updates: {arguments.Updates}.");
                 var installation = new PersistentInstallation(root, tools, executable, Log)
                 {
@@ -175,7 +164,9 @@ internal static class Program
                     if (updater != null) await updater.CheckAsync();
                     cancellation.Token.ThrowIfCancellationRequested();
                     backup.EnsureIdle();
-                    bool preloadWind = mode == LoaderMode.Standalone && await resources.PrepareLaunchAsync(arguments.EnableFastResources, cancellation.Token);
+                    // Completing a pending loader switch can change the audio receipt.
+                    bool preloadWind = mode == LoaderMode.Standalone && await resources.PrepareLaunchAsync(
+                        FastResources.GetLaunchChange(root, settings.EnableFastResources, arguments.EnableFastResources), cancellation.Token);
                     cancellation.Token.ThrowIfCancellationRequested();
                     var start = GameArguments.StartInfo(root, HostRuntime.Resolve().DotnetRoot, arguments.GameArguments, preloadWind,
                         skipPatch: fallback != null);

@@ -17,11 +17,51 @@ public sealed class LauncherUiActionTests
     [Theory]
     [InlineData("--modlaunch-cli")]
     [InlineData("--modlaunch-patch")]
+    [InlineData("--new-melonloader=false")]
+    [InlineData("--fast-resources=true")]
     [InlineData("-noauth")]
     [InlineData("--modlaunch-gui")]
     public void ExplicitGuiRejectsOtherArguments(string other)
     {
         Assert.Throws<ArgumentException>(() => LauncherEntryPoint.ResolveMode(["--modlaunch-gui", other]));
+    }
+
+    [Theory]
+    [InlineData("true", LoaderMode.Standalone, true)]
+    [InlineData("false", LoaderMode.Upstream, false)]
+    public void BooleanAliasesAreConsumedOnlyBeforeTheSeparator(string value, LoaderMode loader, bool fast)
+    {
+        string[] args = [$"--new-melonloader={value}", $"--fast-resources={value}", "-windowed",
+            "--", "--new-melonloader=false", "--fast-resources=true"];
+        Assert.Equal(LauncherMode.Cli, LauncherEntryPoint.ResolveMode(args));
+        var parsed = GameArguments.Parse(args);
+        Assert.Equal(loader, parsed.Loader);
+        Assert.Equal(fast, parsed.EnableFastResources);
+        Assert.Equal(args[2..], parsed.GameArguments);
+    }
+
+    [Theory]
+    [InlineData("--new-melonloader")]
+    [InlineData("--new-melonloader=")]
+    [InlineData("--new-melonloader=upstream")]
+    [InlineData("--fast-resources")]
+    [InlineData("--fast-resources=")]
+    [InlineData("--fast-resources=1")]
+    public void BooleanAliasesRequireAValue(string arg)
+    {
+        Assert.Throws<ArgumentException>(() => GameArguments.Parse([arg]));
+    }
+
+    [Fact]
+    public void AliasesShareExistingConflictAndActionRules()
+    {
+        var patch = GameArguments.Parse(["--modlaunch-patch", "--new-melonloader=false", "--modlaunch-loader=upstream"]);
+        Assert.Equal(LoaderMode.Upstream, patch.Loader);
+        Assert.True(GameArguments.Parse(["--modlaunch-fast-resources", "--fast-resources=true"]).EnableFastResources);
+        Assert.Throws<ArgumentException>(() => GameArguments.Parse(["--new-melonloader=true", "--modlaunch-loader=upstream"]));
+        Assert.Throws<ArgumentException>(() => GameArguments.Parse(["--modlaunch-fast-resources", "--fast-resources=false"]));
+        Assert.Throws<ArgumentException>(() => GameArguments.Parse(["--modlaunch-restore", "--new-melonloader=false"]));
+        Assert.Throws<ArgumentException>(() => GameArguments.Parse(["--modlaunch-patch", "--fast-resources=false"]));
     }
 
     [Theory]
