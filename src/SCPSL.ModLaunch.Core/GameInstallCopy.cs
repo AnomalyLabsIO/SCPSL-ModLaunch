@@ -125,7 +125,12 @@ public static class GameInstallCopy
             throw new IOException("The destination folder is no longer empty. No files were copied.");
         if (refresh && !File.Exists(FileOps.SafePath(destination, ModdingPackage.Player)))
             throw new IOException("Recover the missing game executable with Launch before copying files.");
-        if (File.Exists(FileOps.SafePath(source, FastResources.Receipt)) || new GameFileBackup(source).InspectPatch().PatchState == "Patched")
+        // ModLaunch retains the portable journal after import. A completed restore verifies
+        // all four originals, so that older journal no longer describes the live files.
+        string patchState = new GameFileBackup(source).InspectPatch().PatchState;
+        if (File.Exists(FileOps.SafePath(source, FastResources.Receipt)) || File.Exists(FileOps.SafePath(source, ".modpatch.lock")) ||
+            patchState != "Original files" && File.Exists(FileOps.SafePath(source, ".modpatch/state.json")) ||
+            patchState is "Patched" or "Version edited" or "Reverted edit")
             throw new IOException("Choose a clean game install without active patches or FastResources changes.");
 
         var install = new Install(source, destination, [], []);
@@ -141,6 +146,8 @@ public static class GameInstallCopy
                 if (top && (entry.Name.Equals(LauncherInstallation.ExecutableName, StringComparison.OrdinalIgnoreCase) ||
                     entry.Name.Equals(GameFileBackup.ProxyPath, StringComparison.OrdinalIgnoreCase) ||
                     entry.Name.Equals(".modlaunch", StringComparison.OrdinalIgnoreCase) ||
+                    entry.Name.Equals(".modpatch", StringComparison.OrdinalIgnoreCase) ||
+                    entry.Name.StartsWith(".modpatch-", StringComparison.OrdinalIgnoreCase) && entry.Name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
                     entry.Name.StartsWith(".modlaunch-copy-", StringComparison.OrdinalIgnoreCase) ||
                     refresh && LocalFiles.Contains(entry.Name))) continue;
                 FileOps.RejectLink(entry.FullName);

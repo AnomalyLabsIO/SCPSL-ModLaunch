@@ -48,7 +48,7 @@ internal sealed class LauncherWindow : Form
     private readonly Button unpatch = ActionButton("Unpatch", "Unpatch");
     private readonly string settingsError = "";
     private string? currentGameVersion;
-    private bool isPatched;
+    private bool canUnpatch;
     private bool legacySession;
     private bool updatingMods;
     private bool busy;
@@ -405,14 +405,14 @@ internal sealed class LauncherWindow : Form
 
     private async Task RefreshAsync()
     {
-        isPatched = modListAvailable = false;
+        canUnpatch = modListAvailable = false;
         SetBusy(true);
         _ = ProbeAsync();
         try
         {
             var overview = await Task.Run(() => LauncherInspection.InspectInstallation(root));
             if (IsDisposed) return;
-            isPatched = overview.IsPatched;
+            canUnpatch = overview.CanUnpatch;
             legacySession = overview.HasLegacySession;
             currentGameVersion = overview.GameVersion;
             patchStateValue.Text = overview.PatchState;
@@ -496,7 +496,7 @@ internal sealed class LauncherWindow : Form
         launch.Enabled = !value && !legacySession;
         update.Enabled = launch.Enabled && update.State != UpdateState.Checking;
         copy.Enabled = !value && !legacySession;
-        unpatch.Enabled = !value && isPatched && !legacySession;
+        unpatch.Enabled = !value && canUnpatch && !legacySession;
     }
 
     private void UpdateModCount() => modCount.Text = $"Mods   {mods.CheckedItems.Count} / {mods.Items.Count} enabled";

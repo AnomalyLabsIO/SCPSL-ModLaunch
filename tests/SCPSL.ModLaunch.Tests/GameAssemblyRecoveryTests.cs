@@ -8,6 +8,38 @@ public sealed class GameAssemblyRecoveryTests
     private const string Assembly = "GameAssembly.dll";
 
     [Theory]
+    [InlineData("complete")]
+    [InlineData("pending")]
+    [InlineData("changed")]
+    public void PortableRecoveryVerifiesBothSidesBeforeImport(string scenario)
+    {
+        using var game = new TestGame();
+        var (original, patched) = PatchRecordFixture.Standalone();
+        game.Originals[Assembly] = original;
+        var files = GameFileBackup.PatchPaths.Select(path =>
+        {
+            var bytes = game.Originals[path];
+            string beforeSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+            game.Write(".modpatch/originals/" + beforeSha256, bytes);
+            game.Write(path, path == Assembly ? patched : "updated"u8.ToArray());
+            return new { path, beforeSha256, afterSha256 = FileOps.Hash(Path.Combine(game.Root, path)) };
+        }).ToArray();
+        FileOps.WriteJson(Path.Combine(game.Root, ".modpatch", "state.json"),
+            new { schemaVersion = 1, phase = scenario == "pending" ? "pending" : "applied", files });
+        var backup = new GameFileBackup(game.Root);
+        if (scenario == "complete")
+        {
+            Assert.True(backup.Restore(_ => false));
+            foreach (var file in files) Assert.Equal(game.Originals[file.path], File.ReadAllBytes(Path.Combine(game.Root, file.path)));
+            return;
+        }
+        if (scenario == "changed") game.Write("SCPSL.exe", "local edit"u8.ToArray());
+        Assert.ThrowsAny<Exception>(() => backup.Create());
+        Assert.False(backup.IsAvailable());
+        Assert.Equal(patched, File.ReadAllBytes(Path.Combine(game.Root, Assembly)));
+    }
+
+    [Theory]
     [InlineData("standalone")]
     [InlineData("relocations")]
     [InlineData("backup")]

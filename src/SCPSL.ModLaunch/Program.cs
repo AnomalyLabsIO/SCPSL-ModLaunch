@@ -147,8 +147,14 @@ internal static class Program
                 if (mode == LoaderMode.Upstream && arguments.EnableFastResources == true)
                     throw new ArgumentException("FastResources requires New MelonLoader.");
                 Log($"Loader: {mode}. Updates: {arguments.Updates}.");
-                var installation = new PersistentInstallation(root, tools, executable, Log);
-                await installation.PrepareAsync(arguments.Patch, createBackup: !arguments.Patch || arguments.ManualBackup,
+                var installation = new PersistentInstallation(root, tools, executable, Log)
+                {
+#if DEBUG
+                    SimulatePatchFailure = arguments.SimulatePatchFailure,
+                    SimulateMissingLayer = arguments.SimulateMissingLayer
+#endif
+                };
+                var fallback = await installation.PrepareAsync(arguments.Patch, createBackup: !arguments.Patch || arguments.ManualBackup,
                     mode, arguments.Updates, conflict => Confirm("ModPatch update conflict",
                         "Replace these locally changed tools with the upstream versions?\n\n" + conflict,
                         "UPDATE", fromGui, interactiveConsole), cancellation.Token);
@@ -171,8 +177,9 @@ internal static class Program
                     backup.EnsureIdle();
                     bool preloadWind = mode == LoaderMode.Standalone && await resources.PrepareLaunchAsync(arguments.EnableFastResources, cancellation.Token);
                     cancellation.Token.ThrowIfCancellationRequested();
-                    var start = GameArguments.StartInfo(root, HostRuntime.Resolve().DotnetRoot, arguments.GameArguments, preloadWind);
-                    backup.VerifyLaunch(Log, mode);
+                    var start = GameArguments.StartInfo(root, HostRuntime.Resolve().DotnetRoot, arguments.GameArguments, preloadWind,
+                        skipPatch: fallback != null);
+                    backup.VerifyLaunch(Log, mode, fallback);
                     using var game = Process.Start(start)
                         ?? throw new IOException("SCP:SL could not be started.");
                     gameStarted = true;
@@ -181,6 +188,8 @@ internal static class Program
                     Log($"SCP:SL exited with code {game.ExitCode}.");
                     gameStarted = false;
                     updater?.TryApplyPending();
+                    if (fallback != null && game.ExitCode != 0)
+                        throw new IOException($"SCP:SL exited with code {game.ExitCode} during runtime fallback. See the MelonLoader and ModLaunch logs.");
                 }
                 return 0;
             }
@@ -195,7 +204,7 @@ internal static class Program
     {
         string message = ex is OperationCanceledException ? "Preparation cancelled." : ex.Message;
         Log(message);
-        if (fromGui) Dialog("SCPSL-ModLaunch", message);
+        if (fromGui || ex is PatchFallbackUnavailableException && DialogsEnabled) Dialog("SCPSL-ModLaunch", message);
         return 1;
     }
 

@@ -65,7 +65,8 @@ internal static class ForkPatchEngine
         // Copy leaves the local player in place. ModPatch 3.2 added --patch-only.
         // Earlier engines accept the same verified player and omit it from modifiedFiles.
         string[] playerArgs = samePlayer && live != null &&
-            Version.TryParse(live.ModPatchVersion.Split('+')[0], out var version) && version >= new Version(3, 2, 0)
+            (bundle.Capabilities.Contains("patch-only") ||
+             Version.TryParse(live.ModPatchVersion.Split('+')[0], out var version) && version >= new Version(3, 2, 0))
             ? ["--patch-only"] : ["--clean-launcher", launcher];
         await ToolRunner.RunAsync(executable,
             ["patch", "--game-dir", stage, "--patch-info", manifestPath, .. playerArgs,
@@ -159,7 +160,17 @@ internal static class ForkPatchEngine
         for (int i = 0; i < definitions.Length; i++)
         {
             string name = definitions[i].GetProperty("name").GetString()!;
-            if (outcomes[i].GetProperty("name").GetString() != name) throw new InvalidDataException("ModPatch patch outcome order disagrees with its manifest.");
+            var outcome = outcomes[i];
+            if (outcome.TryGetProperty("source", out var source))
+            {
+                bool configured = i < target.GetProperty("methods").GetProperty("patchMethods").GetArrayLength();
+                if (configured ? source.GetString() != "configured" || outcome.GetProperty("patchMethodIndex").GetInt32() != i ||
+                        outcome.GetProperty("name").GetString() != name :
+                    source.GetString() != "buildTypeOverride" || outcome.GetProperty("patchMethodIndex").ValueKind != JsonValueKind.Null)
+                    throw new InvalidDataException("ModPatch patch identity disagrees with its manifest.");
+            }
+            else if (outcome.GetProperty("name").GetString() != name)
+                throw new InvalidDataException("ModPatch patch outcome order disagrees with its manifest.");
             string? status = outcomes[i].GetProperty("status").GetString();
             string mapped;
             if (status == "applied") mapped = "applied";

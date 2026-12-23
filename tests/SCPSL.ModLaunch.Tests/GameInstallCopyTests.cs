@@ -48,6 +48,25 @@ public sealed class GameInstallCopyTests : IDisposable
     }
 
     [Fact]
+    public void OnlyVerifiedRestoredFilesCanBeCopiedWithARetainedPortableJournal()
+    {
+        game.Write("GameAssembly.dll", PatchRecordFixture.Standalone().Original);
+        var backup = new GameFileBackup(game.Root);
+        backup.Create();
+        game.Write(".modpatch/state.json", "{}"u8.ToArray());
+        game.Write(".modpatch/originals/fixture", [1]);
+        game.Write(".modpatch-interrupted.tmp", [2]);
+        game.Write("SCPSL.exe", [3]);
+        Assert.Throws<IOException>(() => GameInstallCopy.Copy(Source, destination, new Capture(), default));
+        Assert.True(backup.Restore(_ => true));
+
+        GameInstallCopy.Copy(Source, destination, new Capture(), default);
+        Assert.Equal(game.Originals["SCPSL.exe"], File.ReadAllBytes(Path.Combine(destination, "SCPSL.exe")));
+        Assert.False(Directory.Exists(Path.Combine(destination, ".modpatch")));
+        Assert.False(File.Exists(Path.Combine(destination, ".modpatch-interrupted.tmp")));
+    }
+
+    [Fact]
     public void ExtractedLauncherAcceptsAFirstCopyWithoutReplacingItsOfflineComponents()
     {
         string cache = Path.Combine(destination, ".modlaunch");

@@ -48,7 +48,7 @@ public sealed class GameFileBackup(string root)
         if (!File.Exists(StatePath))
         {
             var standalone = StandalonePatch();
-            return standalone == null ? (false, "No recorded patch", null) : (false, "Patched", standalone.GameVersion);
+            return standalone == null ? (false, "No recorded patch", null) : (false, StandaloneStatus(standalone), standalone.GameVersion);
         }
         var state = ReadState();
         if (!state.Complete) return (false, "Backup incomplete", null);
@@ -63,11 +63,12 @@ public sealed class GameFileBackup(string root)
 
         if (state.Patch == null && !FileOps.HashEquals(live[GameAssembly], state.Hashes[GameAssembly]) &&
             StandalonePatch() is { } record && FileOps.HashEquals(record.BaseDllSha256, state.Hashes[GameAssembly]))
-            return (true, "Patched", record.GameVersion);
+            return (true, StandaloneStatus(record), record.GameVersion);
 
         if (state.Patch == null && state.Modded.TryGetValue(ModdingPackage.Player, out var player) &&
             FileOps.HashEquals(live[ModdingPackage.Player], player))
-            return (true, "Unpatched", null);
+            return (true, state.Modded.ContainsKey(GameFileContract.BootConfigPath)
+                ? "Runtime fallback" : "Unpatched", null);
 
         return live.All(file => FileOps.HashEquals(file.Value, state.Hashes[file.Key]))
             ? (true, "Original files", null)
@@ -87,6 +88,9 @@ public sealed class GameFileBackup(string root)
         foreach (var file in state.Hashes.Where(file => state.Refresh?.ContainsKey(file.Key) != true))
             RequireHash(Original(file.Key), file.Value);
     }
+
+    private static string StandaloneStatus(GameAssemblyPatchRecord record) => record.HasConfiguredPatches
+        ? "Patched" : record.VersionWrites.Count == 0 ? "Reverted edit" : "Version edited";
 
     private GameAssemblyPatchRecord? StandalonePatch()
     {
@@ -108,6 +112,38 @@ public sealed class GameFileBackup(string root)
             FileOps.WriteBytes(original, GameAssemblyRecovery.Recover(root, Live(GameAssembly), record));
     }
 
+    private sealed record PortableFile(string Path, string? BeforeSha256, string AfterSha256);
+    private sealed record PortableState(int SchemaVersion, string Phase, PortableFile[] Files);
+
+    // Standalone ModPatch retains only modified files. Import the originals into our own
+    // journal after verifying both sides, including on a retry of an interrupted import.
+    private Dictionary<string, string> PortableOriginals(GameAssemblyPatchRecord? record, State? previous,
+        Dictionary<string, string?> hashes, Dictionary<string, string?> modded)
+    {
+        var sources = new Dictionary<string, string>();
+        string path = Live(".modpatch/state.json");
+        if (!File.Exists(path)) return sources;
+        var state = FileOps.ReadJson<PortableState>(path);
+        if (state.SchemaVersion != 1 || state.Phase != "applied" || state.Files is not { Length: >= 1 and <= 4 } ||
+            record == null || !state.Files.Any(e => e?.Path == GameAssembly))
+            throw new InvalidDataException("Finish recovery in ModPatch before importing this installation.");
+        foreach (var file in state.Files)
+        {
+            if (file == null || !PatchPaths.Contains(file.Path) || !IsHash(file.BeforeSha256) || !IsHash(file.AfterSha256) ||
+                file.Path == GameAssembly && !FileOps.HashEquals(record.BaseDllSha256, file.BeforeSha256) ||
+                previous != null && (!FileOps.HashEquals(hashes[file.Path], file.BeforeSha256) ||
+                    !FileOps.HashEquals(modded.GetValueOrDefault(file.Path), file.AfterSha256)))
+                throw new InvalidDataException("Invalid ModPatch recovery entry. Restore with ModPatch first.");
+            string source = Live(".modpatch/originals/" + file.BeforeSha256);
+            if (!sources.TryAdd(file.Path, source)) throw new InvalidDataException("Duplicate ModPatch recovery entry.");
+            RequireHash(source, file.BeforeSha256);
+            RequireHash(Live(file.Path), file.AfterSha256);
+            hashes[file.Path] = file.BeforeSha256;
+            modded[file.Path] = file.AfterSha256;
+        }
+        return sources;
+    }
+
     public void Create() => Create(readRecord: true);
 
     private void Create(bool readRecord)
@@ -122,7 +158,9 @@ public sealed class GameFileBackup(string root)
         var hashes = state?.Hashes ?? PatchPaths.ToDictionary(path => path, path => (string?)FileOps.Hash(Live(path)));
         var modded = state?.Modded ?? new Dictionary<string, string?>();
         byte[]? recovered = null;
-        if (readRecord && GameAssemblyPatchRecord.Read(Live(GameAssembly)) is { } record)
+        var record = readRecord ? GameAssemblyPatchRecord.Read(Live(GameAssembly)) : null;
+        var portable = readRecord ? PortableOriginals(record, state, hashes, modded) : new Dictionary<string, string>();
+        if (record != null && portable.Count == 0)
         {
             if (state != null && !FileOps.HashEquals(hashes[GameAssembly], record.BaseDllSha256))
                 throw new InvalidDataException("The ModPatch record does not match the interrupted backup.");
@@ -151,7 +189,7 @@ public sealed class GameFileBackup(string root)
                 FileOps.WriteBytes(original, recovered);
                 RequireHash(original, state.Hashes[path]);
             }
-            else FileOps.CopyVerified(Live(path), original, state.Hashes[path]!);
+            else FileOps.CopyVerified(portable.GetValueOrDefault(path) ?? Live(path), original, state.Hashes[path]!);
         }
         Save(state with { Complete = true });
     }
@@ -163,10 +201,31 @@ public sealed class GameFileBackup(string root)
         PatchAsync(createBackup, tools.Fingerprint, tools.ModPatchVersion, tools.PatchInfoSha256, tools.PlayerSha256, patch, tools.Mode);
 
     private async Task<PatchIdentity> PatchAsync(bool createBackup, string tools, string? modPatchVersion, string? patchInfoSha256,
-        string? playerSha256, Func<string, string, Task> patch, LoaderMode mode = LoaderMode.Standalone)
+        string? playerSha256, Func<string, string, Task> patch, LoaderMode mode = LoaderMode.Standalone) =>
+        (await PreparePatchAsync(createBackup, tools, modPatchVersion, patchInfoSha256, playerSha256, patch, mode)).Patch
+            ?? throw new InvalidDataException("ModPatch did not produce a verified receipt.");
+
+    // A fallback is valid only for this launch. Never record a successful patch or
+    // promote an unverified game update into the retained backup.
+    public sealed class RuntimeFallback
+    {
+        internal RuntimeFallback(Dictionary<string, string?> files) => Files = files;
+        internal Dictionary<string, string?> Files { get; }
+    }
+
+    internal async Task<RuntimeFallback?> PrepareLaunchAsync(PatchTools? tools, string player, string playerHash,
+        LoaderMode mode, Func<string, string, Task> patch, Action<string> log, CancellationToken ct, bool forcePatch = false) =>
+        (await PreparePatchAsync(true, tools?.Fingerprint, tools?.ModPatchVersion, tools?.PatchInfoSha256,
+            playerHash, patch, mode, player, log, ct, forcePatch)).Fallback;
+
+    private async Task<(PatchIdentity? Patch, RuntimeFallback? Fallback)> PreparePatchAsync(
+        bool createBackup, string? tools, string? modPatchVersion,
+        string? patchInfoSha256, string? playerSha256, Func<string, string, Task> patch, LoaderMode mode,
+        string? stagedPlayer = null, Action<string>? log = null, CancellationToken ct = default, bool forcePatch = false)
     {
         EnsureIdle();
-        if (createBackup && !IsAvailable()) Create(readRecord: modPatchVersion != null);
+        bool checkRecord = tools == null || modPatchVersion != null;
+        if (createBackup && !IsAvailable()) Create(readRecord: checkRecord);
         var state = LoadComplete();
         state = FinishRefresh(state);
         state = FinishWrites(state);
@@ -174,17 +233,26 @@ public sealed class GameFileBackup(string root)
         RecoverMissingAssembly(state);
         VerifyOriginals(state);
         var live = Observe(PatchPaths);
-        if (live[ModdingPackage.Player] == null && state.Modded.GetValueOrDefault(ModdingPackage.Player) != null)
+        foreach (var file in live)
+            if (file.Value == null && (file.Key != ModdingPackage.Player || state.Modded.GetValueOrDefault(file.Key) == null))
+                throw new FileNotFoundException($"The required game file is missing: {file.Key}.");
+        string unity = FileOps.Hash(Live("UnityPlayer.dll"));
+        if (state.FallbackInputs is { } displaced)
+        {
+            ct.ThrowIfCancellationRequested();
+            RecoverFallbackPlayer(state, displaced, live, unity);
+            // The original is live again or a different update has superseded it.
+            // Clear the pointer with the next journal write. Keep the archive.
+            state = state with { FallbackInputs = null };
+        }
+        if (live[ModdingPackage.Player] == null)
         {
             // A removed, previously installed player can be rebuilt from the retained original.
             state = FinishWrites(BeginWrites(state, "patch-inputs",
                 new() { [ModdingPackage.Player] = null }, new() { [ModdingPackage.Player] = state.Hashes[ModdingPackage.Player] }));
             live[ModdingPackage.Player] = state.Hashes[ModdingPackage.Player];
         }
-        foreach (var file in live)
-            if (file.Value == null) throw new FileNotFoundException($"The required game file is missing: {file.Key}.");
-
-        var record = modPatchVersion != null ? GameAssemblyPatchRecord.Read(Live(GameAssembly)) : null;
+        var record = checkRecord ? GameAssemblyPatchRecord.Read(Live(GameAssembly)) : null;
         RequireHash(Live(GameAssembly), live[GameAssembly]);
         if (record != null && !FileOps.HashEquals(record.BaseDllSha256, state.Hashes[GameAssembly]))
         {
@@ -200,40 +268,107 @@ public sealed class GameFileBackup(string root)
             record = null;
         }
 
-        string unity = FileOps.Hash(Live("UnityPlayer.dll"));
-        if (state.Patch is { } current && current.Mode == mode && current.Tools == tools && current.UnityHash == unity &&
+        if (!forcePatch && state.Patch is { } current && current.Mode == mode && (tools == null || current.Tools == tools) && current.UnityHash == unity &&
             FileOps.HashEquals(current.PlayerSha256, playerSha256) &&
             (playerSha256 == null || mode == LoaderMode.Upstream && FileOps.HashEquals(live[ModdingPackage.Player], playerSha256) ||
                 MatchesPlayerAndPreservedFiles(live, state.Hashes, playerSha256)) &&
             live.All(file => state.Modded.TryGetValue(file.Key, out string? hash) && FileOps.HashEquals(file.Value, hash)) &&
-            (modPatchVersion == null || record is { HasConfiguredPatches: true } &&
-                record.ModPatchVersion == modPatchVersion && FileOps.HashEquals(record.PatchInfoSha256, patchInfoSha256)))
-            return current;
+            (!checkRecord || record is { HasConfiguredPatches: true } &&
+                record.ModPatchVersion == (modPatchVersion ?? current.ModPatchVersion) &&
+                FileOps.HashEquals(record.PatchInfoSha256, patchInfoSha256 ?? current.PatchInfoSha256)))
+            return (current, null);
 
         Dictionary<string, string?> candidates = record == null
             ? live.Where(file => !FileOps.HashEquals(file.Value, state.Hashes[file.Key]) &&
                 !FileOps.HashEquals(file.Value, state.Modded.GetValueOrDefault(file.Key))).ToDictionary(file => file.Key, file => file.Value)
             : [];
-        var pending = new PatchIdentity(tools, unity, "", 0, Guid.NewGuid().ToString("N"))
+        var pending = tools == null ? null : new PatchIdentity(tools, unity, "", 0, Guid.NewGuid().ToString("N"))
         {
             Mode = mode,
             ModPatchVersion = modPatchVersion, PatchInfoSha256 = patchInfoSha256, PlayerSha256 = playerSha256,
             Candidates = candidates.Count == 0 ? null : candidates
         };
-        string receipt = Receipt(pending.Attempt);
-        Directory.CreateDirectory(Path.GetDirectoryName(receipt)!);
-        foreach (var file in candidates)
-            FileOps.CopyVerified(Live(file.Key), Candidate(file.Key), file.Value!);
+        if (pending != null)
+            foreach (var file in candidates)
+                FileOps.CopyVerified(Live(file.Key), Candidate(file.Key), file.Value!);
         VerifyObservation(live);
+        ct.ThrowIfCancellationRequested();
         var before = live.Where(file => !candidates.ContainsKey(file.Key)).ToDictionary(file => file.Key, file => file.Value);
         state = BeginWrites(state, "patch-inputs", before, before.Keys.ToDictionary(path => path, path => state.Hashes[path]));
         state = FinishWrites(state);
-        VerifyObservation(PatchInputs(state, pending));
-        RequireHash(Live("UnityPlayer.dll"), unity);
+        var inputs = PatchInputs(state, candidates);
+        inputs.Add("UnityPlayer.dll", unity);
+        VerifyObservation(inputs);
         state = state with { PendingPatch = pending, Patch = null };
         Save(state);
-        await patch(receipt, PatchInputPath(pending, SessionTransaction.RuntimeMetadataPath));
-        return RecoverPatch(state).Patch ?? throw new InvalidDataException("ModPatch did not produce a verified receipt.");
+        if (pending != null)
+        {
+            string receipt = Receipt(pending.Attempt);
+            Directory.CreateDirectory(Path.GetDirectoryName(receipt)!);
+            try
+            {
+                await patch(receipt, PatchInputPath(pending, SessionTransaction.RuntimeMetadataPath));
+                if (!File.Exists(receipt)) log?.Invoke("ERROR: ModPatch did not produce a receipt.");
+            }
+            catch (Exception ex) when (stagedPlayer != null && !ct.IsCancellationRequested &&
+                ex is IOException or InvalidDataException or TimeoutException or System.ComponentModel.Win32Exception)
+            {
+                log?.Invoke($"ERROR: ModPatch failed. {ex}");
+            }
+            // Validate a finished receipt or roll back only writes proven by the
+            // engine report. Unknown writes and invalid receipts remain fatal.
+            ct.ThrowIfCancellationRequested();
+            EnsureIdle();
+            state = RecoverPatch(state);
+            if (state.Patch != null || stagedPlayer == null) return (state.Patch, null);
+        }
+        if (mode != LoaderMode.Standalone)
+            throw new PatchFallbackUnavailableException("The upstream player cannot require the offline compatibility layer.");
+        return (null, InstallFallbackPlayer(state, inputs, stagedPlayer!, playerSha256!, log!));
+    }
+
+    private void RecoverFallbackPlayer(State state, Dictionary<string, string?> displaced,
+        Dictionary<string, string?> live, string unity)
+    {
+        const string exe = ModdingPackage.Player;
+        // Return the displaced executable to the normal candidate workflow only
+        // for the same update, and never overwrite a newer executable.
+        if (live[exe] != null && !FileOps.HashEquals(live[exe], state.Modded[exe]) ||
+            !FileOps.HashEquals(displaced["UnityPlayer.dll"], unity) ||
+            live.Any(file => file.Key != exe && !FileOps.HashEquals(displaced[file.Key], file.Value))) return;
+
+        string hash = displaced[exe]!;
+        CheckDestination(exe);
+        RequireHash(Live(exe), live[exe]);
+        FileOps.CopyVerified(Previous(hash, exe), Live(exe), hash);
+        live[exe] = hash;
+    }
+
+    private RuntimeFallback InstallFallbackPlayer(State state, Dictionary<string, string?> inputs, string player,
+        string playerHash, Action<string> log)
+    {
+        VerifyObservation(inputs);
+        if (GameAssemblyPatchRecord.Read(Live(GameAssembly)) != null)
+            throw new InvalidDataException("Runtime startup requires the restored, unpatched GameAssembly.dll.");
+
+        const string exe = ModdingPackage.Player;
+        if (!FileOps.HashEquals(inputs[exe], state.Hashes[exe]) && !FileOps.HashEquals(inputs[exe], playerHash))
+        {
+            // A game update may supply a different executable. Preserve it
+            // separately without promoting any unverified patch candidates.
+            string archive = Previous(inputs[exe]!, exe);
+            if (File.Exists(archive)) RequireHash(archive, inputs[exe]);
+            else FileOps.CopyVerified(Live(exe), archive, inputs[exe]!);
+            state = state with { FallbackInputs = new(inputs) };
+            log($"Saved the updated game executable in {archive}.");
+        }
+        // Journal ownership before copying, just as for the upstream proxy.
+        state.Modded[exe] = playerHash;
+        Save(state);
+        RequireHash(Live(exe), inputs[exe]);
+        if (!FileOps.HashEquals(inputs[exe], playerHash)) FileOps.CopyVerified(player, Live(exe), playerHash);
+        inputs[exe] = playerHash;
+        return new RuntimeFallback(inputs);
     }
 
     private static bool MatchesPlayerAndPreservedFiles(Dictionary<string, string?> live, Dictionary<string, string?> originals, string playerHash) =>
@@ -241,11 +376,12 @@ public sealed class GameFileBackup(string root)
         FileOps.HashEquals(live[SessionTransaction.RuntimeMetadataPath], originals[SessionTransaction.RuntimeMetadataPath]) &&
         FileOps.HashEquals(live[GameFileContract.BundleVersionPath], originals[GameFileContract.BundleVersionPath]);
 
-    public void CompleteInstallation()
+    public void CompleteInstallation(RuntimeFallback? fallback = null)
     {
         EnsureIdle();
         var state = RecoverPatch(FinishWrites(FinishRefresh(LoadComplete())));
-        if (state.Patch == null || PatchPaths.Any(path => !FileOps.HashEquals(ObserveOne(Live(path)), state.Modded[path])))
+        if (fallback != null) VerifyFallback(state, fallback);
+        else if (state.Patch == null || PatchPaths.Any(path => !FileOps.HashEquals(ObserveOne(Live(path)), state.Modded[path])))
             throw new IOException("The patched game files changed before installation completed.");
 
         var current = RefreshOriginals(ref state, InstallGamePaths, verifyUnchangedBackup: false);
@@ -325,13 +461,14 @@ public sealed class GameFileBackup(string root)
             // A foreign or damaged journal must not block Copy or be overwritten.
             return;
         }
-        if (state.Patch == null || state.Write != null || state.Refresh != null) return;
+        if (state.PendingPatch != null || state.Write != null || state.Refresh != null ||
+            state.Patch == null && !state.Modded.ContainsKey(ModdingPackage.Player)) return;
         var retained = new Dictionary<string, string?>();
         if (state.Modded.TryGetValue(ModdingPackage.Player, out var player) && player != null &&
             !FileOps.HashEquals(player, state.Hashes[ModdingPackage.Player]) &&
             FileOps.HashEquals(player, ObserveOne(Live(ModdingPackage.Player))))
             retained[ModdingPackage.Player] = player;
-        string? proxy = state.Patch.Mode == LoaderMode.Upstream ? state.Modded.GetValueOrDefault(ProxyPath) : null;
+        string? proxy = state.Patch?.Mode == LoaderMode.Upstream ? state.Modded.GetValueOrDefault(ProxyPath) : null;
         if (proxy != null && File.Exists(Live(ProxyPath)))
         {
             RequireHash(Live(ProxyPath), proxy);
@@ -340,7 +477,8 @@ public sealed class GameFileBackup(string root)
             File.Delete(Live(ProxyPath));
         }
         else proxy = null;
-        try { Save(state with { Patch = null, ModdedValues = retained }); }
+        try { Save(state with { Patch = null, ModdedValues = retained,
+            FallbackInputs = retained.ContainsKey(ModdingPackage.Player) ? state.FallbackInputs : null }); }
         catch
         {
             if (proxy != null && !File.Exists(Live(ProxyPath))) FileOps.CopyVerified(ProxyHistory(ProxyPath, proxy), Live(ProxyPath), proxy);
@@ -440,7 +578,7 @@ public sealed class GameFileBackup(string root)
         if (pending.VerifiedReceiptSha256 != null) return PromotePatch(state, pending);
 
         VerifyOriginals(state);
-        var inputs = PatchInputs(state, pending);
+        var inputs = PatchInputs(state, pending.Candidates);
         foreach (string path in pending.Candidates?.Keys.AsEnumerable() ?? []) RequireHash(Candidate(path), inputs[path]);
         var live = Observe(PatchPaths);
         if (!FileOps.HashEquals(FileOps.Hash(Live("UnityPlayer.dll")), pending.UnityHash))
@@ -583,8 +721,8 @@ public sealed class GameFileBackup(string root)
             if (File.Exists(path)) File.Delete(path);
     }
 
-    private static Dictionary<string, string?> PatchInputs(State state, PatchIdentity attempt) => PatchPaths.ToDictionary(path => path,
-        path => attempt.Candidates?.GetValueOrDefault(path) ?? state.Hashes[path]);
+    private static Dictionary<string, string?> PatchInputs(State state, Dictionary<string, string?>? candidates) =>
+        PatchPaths.ToDictionary(path => path, path => candidates?.GetValueOrDefault(path) ?? state.Hashes[path]);
 
     private string PatchInputPath(PatchIdentity attempt, string relative) =>
         attempt.Candidates?.ContainsKey(relative) == true ? Candidate(relative) : Original(relative);
@@ -732,7 +870,7 @@ public sealed class GameFileBackup(string root)
             }
             if (state.Hashes.TryGetValue(LegacyProxyPath, out var original) && original == null)
                 state.Hashes.Remove(LegacyProxyPath);
-            state = state with { Patch = null, ModdedValues = [] };
+            state = state with { Patch = null, ModdedValues = [], FallbackInputs = null };
         }
         if (write.Kind == "install-game")
             foreach (var file in write.After) state.Modded[file.Key] = file.Value;
@@ -764,9 +902,15 @@ public sealed class GameFileBackup(string root)
     private State ReadState()
     {
         var state = FileOps.ReadJson<State>(StatePath);
-        if (state.Schema is not (1 or 2 or 3 or 4) || !ValidMap(state.Hashes, AllPaths) ||
+        if (state.Schema is not (1 or 2 or 3 or 4 or 5) || !ValidMap(state.Hashes, AllPaths) ||
             PatchPaths.Any(path => !state.Hashes.TryGetValue(path, out string? hash) || hash == null) ||
             !ValidMap(state.Modded, state.Hashes.Keys) ||
+            (state.Schema == 5) != (state.FallbackInputs != null) ||
+            state.FallbackInputs is { } inputs && (!state.Complete || state.Patch != null || state.PendingPatch != null ||
+                inputs.Count != PatchPaths.Length + 1 || !ValidMap(inputs, PatchPaths.Append("UnityPlayer.dll")) ||
+                inputs.ContainsValue(null) || state.Modded.GetValueOrDefault(ModdingPackage.Player) == null ||
+                FileOps.HashEquals(inputs[ModdingPackage.Player], state.Hashes[ModdingPackage.Player]) ||
+                FileOps.HashEquals(inputs[ModdingPackage.Player], state.Modded[ModdingPackage.Player])) ||
             state.Refresh is { } refresh && (!ValidMap(refresh, AllPaths) || state.Write != null || state.PendingPatch != null ||
                 refresh.Any(file => file.Value == null && PatchPaths.Contains(file.Key))) ||
             state.Patch is { } patch && (!ValidPatch(patch, true) || PatchPaths.Any(path => !state.Modded.ContainsKey(path))) ||
@@ -837,7 +981,8 @@ public sealed class GameFileBackup(string root)
     private static bool IsHash(string? hash) => hash is { Length: 64 } && hash.All(Uri.IsHexDigit);
     private void Save(State state) => FileOps.WriteJson(StatePath, state with
     {
-        Schema = state.Schema == 4 || state.Patch?.ModPatchVersion != null || state.PendingPatch?.ModPatchVersion != null ||
+        Schema = state.FallbackInputs != null ? 5 :
+            state.Schema >= 4 || state.Patch?.ModPatchVersion != null || state.PendingPatch?.ModPatchVersion != null ||
             state.PendingPatch?.Candidates != null ? 4 : state.Hashes.ContainsKey(ProxyPath) ? 3 : 2,
         ModdedValues = state.Modded
     });
@@ -878,13 +1023,24 @@ public sealed class GameFileBackup(string root)
             if (File.Exists(parent)) throw new IOException($"A file occupies a required game directory: {parent}");
     }
 
-    public void VerifyLaunch(Action<string> log, LoaderMode mode = LoaderMode.Standalone)
+    private void VerifyFallback(State state, RuntimeFallback fallback)
+    {
+        if (state.Patch != null || state.Write != null || state.PendingPatch != null || state.Refresh != null ||
+            !FileOps.HashEquals(state.Modded.GetValueOrDefault(ModdingPackage.Player), fallback.Files[ModdingPackage.Player]))
+            throw new IOException("Runtime startup preparation is incomplete.");
+        VerifyObservation(fallback.Files);
+        if (!File.Exists(Live(RuntimeInstallation.CompatibilityLayer)))
+            throw new PatchFallbackUnavailableException("The SCP:SL compatibility layer is missing.");
+    }
+
+    public void VerifyLaunch(Action<string> log, LoaderMode mode = LoaderMode.Standalone, RuntimeFallback? fallback = null)
     {
         EnsureIdle();
         var state = LoadComplete();
-        if (state.Patch?.PlayerSha256 == null || state.Patch.Mode != mode || state.Write != null || state.PendingPatch != null || state.Refresh != null)
+        if (fallback != null && mode == LoaderMode.Standalone) VerifyFallback(state, fallback);
+        else if (fallback != null || state.Patch?.PlayerSha256 == null || state.Patch.Mode != mode || state.Write != null || state.PendingPatch != null || state.Refresh != null)
             throw new IOException("Game preparation is incomplete.");
-        RequireHash(Live(ModdingPackage.Player), state.Patch.PlayerSha256);
+        else RequireHash(Live(ModdingPackage.Player), state.Patch.PlayerSha256);
         if (File.Exists(Live(LegacyProxyPath)) || File.Exists(Live(RuntimeInstallation.BootstrapPluginPath)))
             throw new IOException("A legacy proxy or bootstrap plugin appeared during preparation. Restart ModLaunch to check it.");
         if (mode == LoaderMode.Upstream)
@@ -941,7 +1097,8 @@ public sealed class GameFileBackup(string root)
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool ClearPendingMelonLoader = false);
     private sealed record State(int Schema, bool Complete, Dictionary<string, string?> Hashes,
         Dictionary<string, string?>? ModdedValues = null, PatchIdentity? Patch = null, PatchIdentity? PendingPatch = null,
-        Dictionary<string, string?>? Refresh = null, PendingWrite? Write = null)
+        Dictionary<string, string?>? Refresh = null, PendingWrite? Write = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, string?>? FallbackInputs = null)
     {
         [System.Text.Json.Serialization.JsonIgnore]
         public Dictionary<string, string?> Modded => ModdedValues ?? EmptyModded;

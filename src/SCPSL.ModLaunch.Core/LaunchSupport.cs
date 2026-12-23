@@ -9,6 +9,10 @@ public sealed record LaunchArguments(string[] GameArguments, bool ManualBackup =
     bool Patch = false, bool ManualRestore = false, bool? CheckForUpdates = null, bool? EnableFastResources = null,
     LoaderMode? Loader = null)
 {
+#if DEBUG
+    public bool SimulatePatchFailure { get; init; }
+    public bool SimulateMissingLayer { get; init; }
+#endif
     public UpdatePolicy Updates => CheckForUpdates switch
     {
         true => UpdatePolicy.Update, false => UpdatePolicy.Offline, null => UpdatePolicy.Repair
@@ -47,16 +51,23 @@ public static class GuiLaunchActions
 
 public static class GameArguments
 {
+    private const string SkipPatch = "--skip-patch";
+
     public static LaunchArguments Parse(string[] args)
     {
         _ = LauncherEntryPoint.ResolveMode(args);
         var forwarded = new List<string>();
         bool launcherModeOptions = true;
         bool backup = false, patch = false, restore = false;
+#if DEBUG
+        bool failPatch = false, noLayer = false;
+#endif
         bool? checkForUpdates = null, fastResources = null;
         LoaderMode? loader = null;
         foreach (string arg in args)
         {
+            // Reserved for ModLaunch, even after the game argument separator.
+            if (arg == SkipPatch) continue;
             if (arg == "--") launcherModeOptions = false;
             if (!launcherModeOptions)
             {
@@ -67,6 +78,10 @@ public static class GameArguments
             {
                 case "--modlaunch-cli" or "--modlaunch-gui": break;
                 case "--modlaunch-backup": backup = true; break;
+#if DEBUG
+                case "--modlaunch-dev-patch-fail": failPatch = true; break;
+                case "--modlaunch-dev-no-layer": noLayer = true; break;
+#endif
                 case "--modlaunch-patch": patch = true; break;
                 case "--modlaunch-restore": restore = true; break;
                 case string option when option.StartsWith("--modlaunch-loader=", StringComparison.Ordinal):
@@ -105,20 +120,63 @@ public static class GameArguments
             throw new ArgumentException("FastResources options apply to Launch only.");
         if (loader.HasValue && (restore || backup && !patch))
             throw new ArgumentException("Loader selection applies to Launch or Patch only.");
-        return new LaunchArguments(forwarded.ToArray(), backup, patch, restore, checkForUpdates, fastResources, loader);
+        var result = new LaunchArguments(forwarded.ToArray(), backup, patch, restore, checkForUpdates, fastResources, loader);
+#if DEBUG
+        if ((backup || patch || restore) && (failPatch || noLayer))
+            throw new ArgumentException("Patch failure simulation applies to Launch only.");
+        result = result with { SimulatePatchFailure = failPatch, SimulateMissingLayer = noLayer };
+#endif
+        return result;
     }
 
-    public static ProcessStartInfo StartInfo(string gameDirectory, string dotnetRoot, IEnumerable<string> args, bool preloadWind = false)
+    public static ProcessStartInfo StartInfo(string gameDirectory, string dotnetRoot, IEnumerable<string> args,
+        bool preloadWind = false, bool skipPatch = false)
     {
         var psi = new ProcessStartInfo(FileOps.SafePath(gameDirectory, "SCPSL.exe")) { WorkingDirectory = gameDirectory, UseShellExecute = false };
-        foreach (string argument in args) psi.ArgumentList.Add(argument);
+        if (skipPatch) psi.ArgumentList.Add(SkipPatch);
+        foreach (string argument in args)
+            if (argument != SkipPatch) psi.ArgumentList.Add(argument);
+        if (skipPatch)
+        {
+            ValidateLoaderArguments(psi.ArgumentList, gameDirectory);
+            psi.Environment.Remove("MELONLOADER_LOADED");
+        }
         psi.Environment["DOTNET_ROOT_X64"] = dotnetRoot;
         psi.Environment["DOTNET_ROOT"] = dotnetRoot;
         if (preloadWind) psi.Environment["SCPSL_PRELOAD_WIND"] = "1";
         else psi.Environment.Remove("SCPSL_PRELOAD_WIND");
         return psi;
     }
+
+    private static void ValidateLoaderArguments(IList<string> args, string gameDirectory)
+    {
+        // Match Bootstrap.ArgParser. A flag is defined regardless of its value.
+        // Only the first basedir is used, and only when the directory exists.
+        bool foundBase = false;
+        for (int i = 0; i < args.Count; i++)
+        {
+            string token = args[i];
+            if (!token.StartsWith('-')) continue;
+            string option = token.StartsWith("--", StringComparison.Ordinal) ? token[2..] : token[1..];
+            int equals = option.IndexOf('=');
+            string name = equals < 0 ? option : option[..equals];
+            if (name.Equals("no-mods", StringComparison.OrdinalIgnoreCase))
+                throw new PatchFallbackUnavailableException("Runtime patching requires MelonLoader. Remove --no-mods.");
+            if (foundBase || !name.Equals("melonloader.basedir", StringComparison.OrdinalIgnoreCase)) continue;
+            foundBase = true;
+            string? value = equals >= 0 ? option[(equals + 1)..] :
+                i + 1 < args.Count && !args[i + 1].StartsWith('-') ? args[i + 1] : null;
+            if (string.IsNullOrWhiteSpace(value)) continue;
+            string directory = Path.GetFullPath(value, Path.GetFullPath(gameDirectory));
+            if (Directory.Exists(directory) && !File.Exists(FileOps.SafePath(directory, RuntimeInstallation.CompatibilityLayer)))
+                throw new PatchFallbackUnavailableException($"The SCP:SL compatibility layer is missing from {directory}. Remove --melonloader.basedir or install it there.");
+        }
+    }
 }
+
+public sealed class PatchFallbackUnavailableException(string reason, Exception? inner = null)
+    : IOException($"Runtime patching is unavailable. {reason}\n\n" +
+        "Reinstall the full SCPSL-ModLaunch package and select New MelonLoader (standalone).", inner);
 
 public static class LoaderConfig
 {

@@ -341,6 +341,33 @@ public sealed class LoaderCutoverTests
     }
 
     [Fact]
+    public async Task UpstreamPatchFailureDoesNotPinADeadEndForTheStandaloneRetry()
+    {
+        using var f = new Fixture();
+        await f.Seed();
+        await f.Prepare(Standalone);
+        f.FailPatch = true;
+        var error = await Assert.ThrowsAsync<PatchFallbackUnavailableException>(() => f.Prepare(Upstream, UpdatePolicy.Update));
+        Assert.Contains("standalone", error.Message);
+        Assert.False(f.Exists(PersistentInstallation.PendingRuntimePath));
+        Assert.False(f.Exists(Proxy));
+        f.FailPatch = false;
+        await f.Prepare(Standalone, UpdatePolicy.Offline);
+        f.AssertMode(Standalone);
+    }
+
+    [Fact]
+    public async Task MissingLayerAndUnavailableOfflinePackageGiveReinstallGuidance()
+    {
+        using var f = new Fixture();
+        await f.Seed();
+        File.Delete(f.PathOf(".modlaunch/" + ModdingSource.Loader.Metadata));
+        var error = await Assert.ThrowsAsync<PatchFallbackUnavailableException>(() => f.Prepare(Standalone, UpdatePolicy.Offline));
+        Assert.Contains("Reinstall the full SCPSL-ModLaunch package", error.Message);
+        Assert.Empty(f.Feed.Requests);
+    }
+
+    [Fact]
     public async Task RepairUsesOnlyTheMissingFeedAndHonorsAnOfflineOverride()
     {
         using var f = new Fixture();
@@ -379,6 +406,7 @@ public sealed class LoaderCutoverTests
         internal readonly Feed Feed = new();
         internal readonly PersistentTools Tools;
         internal bool Interrupt;
+        internal bool FailPatch;
         internal bool AudioConflict;
         private readonly HttpClient http;
         private readonly PersistentInstallation installer;
@@ -408,6 +436,7 @@ public sealed class LoaderCutoverTests
                     var mode = Enum.Parse<LoaderMode>(Get("--loader-mode"));
                     Assert.False(Exists(Proxy));
                     if (mode == Upstream) Assert.False(Exists(Bootstrap));
+                    if (FailPatch) throw new IOException("Injected failure.");
                     var selected = new PatchTools(Get("--tool-dir"), Get("--patch-revision"), "", Get("--modpatch-version"),
                         Get("--patch-info-sha256"), Get("--clean-launcher-sha256"), mode);
                     byte[] player = File.ReadAllBytes(Get("--clean-launcher"));

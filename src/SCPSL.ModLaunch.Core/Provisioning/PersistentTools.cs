@@ -72,16 +72,23 @@ public sealed class PersistentTools
         string originPath = FileOps.SafePath(target, OriginFile);
 
         string? packaged = null;
-        string Packaged() => packaged ??= localPackage == null ? throw MissingPackage() : ExtractPackage(EngineArchive);
+        string Packaged() => packaged ??= localPackage == null ? throw new MissingPackageException() : ExtractPackage(EngineArchive);
         try
         {
             var bundle = ModPatchBundle.ReadInstalled(target);
             RemoteEngine? initial = null;
             if (bundle == null && localPackage == null)
             {
-                initial = allowDownload ? await TryCheckAsync(() => CheckEngineAsync(null, ct), ct) : null;
-                if (initial == null) throw MissingPackage();
-                packaged = await ResolveEnginePackageAsync(initial.Tag, initial.Digest, true, _ => Task.CompletedTask, ct);
+                initial = allowDownload ? await TryCheckAsync(() => CheckEngineAsync(null, ct), ct, optional: false) : null;
+                if (initial != null)
+                    packaged = await TryCheckAsync(() => ResolveEnginePackageAsync(initial.Tag, initial.Digest, true,
+                        _ => Task.CompletedTask, ct), ct, optional: false);
+                if (packaged == null)
+                {
+                    if (File.Exists(FileOps.SafePath(target, Bundle)))
+                        throw new InvalidDataException("The installed ModPatch bundle inventory is invalid.");
+                    throw new MissingPackageException();
+                }
             }
             string installed = bundle != null ? target : Packaged();
             bundle ??= ModPatchBundle.Read(installed, verifyPackage: false);
@@ -90,15 +97,16 @@ public sealed class PersistentTools
                 file.RelativePath == $"clean_launchers/{upstreamUnity}/SCPSL.exe");
             string? playerPath = player == null ? null : FileOps.SafePath(target, player.RelativePath);
             bool missingEngine = !File.Exists(executable) || playerPath != null && !File.Exists(playerPath);
-            bool replaceEngine = !bundle.SupportsPatchRecord ||
+            bool invalidEngine = installed == target && File.Exists(executable) && (!ArtifactCache.Matches(executable, bundle.ExecutableSha256) ||
+                string.IsNullOrWhiteSpace(readProductVersion(executable)));
+            bool replaceEngine = invalidEngine || !bundle.SupportsPatchRecord ||
                 upstreamUnity != null && (player == null || !bundle.Capabilities.Contains(ModPatchBundle.BundleVersionCapability) ||
                     File.Exists(playerPath) && !ArtifactCache.Matches(playerPath, player.Sha256)) ||
-                (installed != target && Directory.Exists(target)) ||
-                (File.Exists(executable) && (!ArtifactCache.Matches(executable, bundle.ExecutableSha256) ||
-                    string.IsNullOrWhiteSpace(readProductVersion(executable))));
+                (installed != target && Directory.Exists(target));
             bool repair = allowDownload && localPackage == null && (replaceEngine || missingEngine && origin.EngineDigest == null);
             var replacement = initial == null && (checkUpdates || repair)
-                ? await TryCheckAsync(() => CheckEngineAsync(replaceEngine || repair ? null : origin with { EngineRevision = bundle.SourceRevision }, ct), ct) : null;
+                ? await TryCheckAsync(() => CheckEngineAsync(replaceEngine || repair ? null : origin with { EngineRevision = bundle.SourceRevision }, ct),
+                    ct, optional: !repair) : null;
             string? definitionRevision = checkUpdates && updateDefinition
                 ? await TryCheckAsync(() => CheckDefinitionAsync(origin.DefinitionRevision, ct), ct) : null;
 
@@ -112,7 +120,7 @@ public sealed class PersistentTools
                         {
                             if (!replaceEngine && !repair && !await IsNewerAsync(bundle.SourceRevision, candidate.SourceRevision, ct))
                                 throw new InvalidDataException("The ModPatch asset source is not ahead of the selected engine.");
-                        }, ct), ct);
+                        }, ct), ct, optional: !repair);
                     if (incoming != null)
                         next = BuildOrigin(incoming, ModPatchBundle.Read(incoming), replacement);
                 }
@@ -147,12 +155,16 @@ public sealed class PersistentTools
                             if (!FileOps.HashEquals(candidate.SourceSha256, origin.EngineSourceHash))
                                 throw new InvalidDataException("The recovered ModPatch package has a different source identity.");
                             return Task.CompletedTask;
-                        }, ct), ct);
+                        }, ct), ct, optional: localPackage != null);
+                        if (incoming == null && localPackage == null && File.Exists(EngineCachePath(origin.EngineDigest)))
+                            throw new InvalidDataException("The cached ModPatch package does not match its recorded digest.");
                     }
                     replaceEngine = incoming == null;
                 }
                 if (incoming == null && replaceEngine)
                 {
+                    if (invalidEngine && localPackage == null)
+                        throw new InvalidDataException("The installed ModPatch executable failed verification.");
                     incoming = Packaged();
                     next = BuildOrigin(incoming, ModPatchBundle.Read(incoming), null);
                     log("Replacing the installed engine with the verified local ModPatch.");
@@ -192,7 +204,7 @@ public sealed class PersistentTools
                             string? recovered = ArtifactCache.Matches(cached, origin.DefinitionHash) ? cached : null;
                             if (recovered == null && allowDownload)
                                 recovered = await TryCheckAsync(() => artifacts.DownloadAsync(DefinitionUrl(origin.DefinitionRevision),
-                                    cached, origin.DefinitionHash, false, ct, maximumBytes: 8L * 1024 * 1024), ct);
+                                    cached, origin.DefinitionHash, false, ct, maximumBytes: 8L * 1024 * 1024), ct, optional: false);
                             if (recovered != null)
                             {
                                 definition = File.ReadAllBytes(recovered);
@@ -203,10 +215,12 @@ public sealed class PersistentTools
                                 definition = File.ReadAllBytes(FileOps.SafePath(source, ModPatchBundle.Manifest));
                                 definitionRevision = next.DefinitionRevision;
                             }
-                            else throw new IOException("Could not recover the recorded ModPatch definition.");
+                            else if (File.Exists(cached))
+                                throw new InvalidDataException("The cached ModPatch definition does not match its recorded digest.");
+                            else throw new MissingPackageException("Could not recover the recorded ModPatch definition.");
                         }
                     }
-                    Publish(target, previous, source, installed, origin, next, definition, definitionRevision, observed);
+                    await PublishAsync(target, previous, source, installed, origin, next, definition, definitionRevision, observed, ct);
                     bundle = ModPatchBundle.Read(target, verifyPackage: false);
                     origin = ReadOrigin(target, bundle);
                 }
@@ -223,8 +237,9 @@ public sealed class PersistentTools
         finally { if (packaged != null) Directory.Delete(packaged, recursive: true); }
     }
 
-    private static IOException MissingPackage() =>
-        new("No verified ModPatch package is available. Connect to the internet or extract the complete SCPSL-ModLaunch ZIP.");
+    internal sealed class MissingPackageException(string message =
+        "No verified ModPatch package is available. Connect to the internet or extract the complete SCPSL-ModLaunch ZIP.")
+        : IOException(message);
 
     private (string Version, string Hash) VerifiedEngine(string directory, ModPatchBundle bundle)
     {
@@ -240,10 +255,12 @@ public sealed class PersistentTools
         return (version, hash);
     }
 
+    private string EngineCachePath(string digest) => FileOps.SafePath(cache, $"downloads/ModPatch-{digest}.zip");
+
     private async Task<string?> ResolveEnginePackageAsync(string tag, string digest, bool allowDownload,
         Func<ModPatchBundle, Task> validate, CancellationToken ct)
     {
-        string zip = FileOps.SafePath(cache, $"downloads/ModPatch-{digest}.zip");
+        string zip = EngineCachePath(digest);
         if (!ArtifactCache.Matches(zip, digest))
         {
             if (!allowDownload) return null;
@@ -315,12 +332,14 @@ public sealed class PersistentTools
         return comparison.RootElement.GetProperty("status").GetString() == "ahead";
     }
 
-    private async Task<T?> TryCheckAsync<T>(Func<Task<T>> check, CancellationToken ct) where T : class?
+    // Required downloads may be unavailable, but verification and filesystem errors must surface.
+    private async Task<T?> TryCheckAsync<T>(Func<Task<T>> check, CancellationToken ct, bool optional = true) where T : class?
     {
         try { return await check(); }
-        catch (Exception ex) when (!ct.IsCancellationRequested &&
-            ex is HttpRequestException or IOException or UnauthorizedAccessException or JsonException or InvalidDataException or
-            InvalidOperationException or KeyNotFoundException or OperationCanceledException)
+        catch (Exception ex) when (!ct.IsCancellationRequested && (
+            ex is HttpRequestException or OperationCanceledException or TimeoutException or IOException { InnerException: System.Net.Sockets.SocketException } ||
+            optional && ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or
+                InvalidOperationException or KeyNotFoundException))
         {
             log($"ModPatch update check unavailable: {ex.Message}");
             return null;
@@ -347,8 +366,8 @@ public sealed class PersistentTools
         return conflicts;
     }
 
-    private void Publish(string target, string previous, string source, string currentSource, Origin origin, Origin? next,
-        byte[]? definition, string? definitionRevision, PreparedFile[]? observed)
+    private async Task PublishAsync(string target, string previous, string source, string currentSource, Origin origin, Origin? next,
+        byte[]? definition, string? definitionRevision, PreparedFile[]? observed, CancellationToken ct)
     {
         string stage = Scratch("modpatch-install");
         Directory.CreateDirectory(stage);
@@ -389,8 +408,23 @@ public sealed class PersistentTools
                 if (File.Exists(candidate) && FileOps.HashEquals(FileOps.Hash(candidate), origin.DefinitionHash))
                     FileOps.CopyVerified(candidate, manifest, origin.DefinitionHash);
             }
-            _ = VerifiedEngine(stage, ModPatchBundle.Read(stage, verifyPackage: false));
+            var bundle = ModPatchBundle.Read(stage, verifyPackage: false);
+            _ = VerifiedEngine(stage, bundle);
             if (!File.Exists(manifest)) throw new FileNotFoundException("The ModPatch definition is missing.", manifest);
+            if (bundle.Capabilities.Contains("validate"))
+            {
+                string report = FileOps.SafePath(stage, $"validate-{Guid.NewGuid():N}.json");
+                await ToolRunner.RunAsync(FileOps.SafePath(stage, ModPatchBundle.Executable),
+                    ["validate", "--patch-info", manifest, "--result", report], stage, HostRuntime.Resolve().DotnetRoot,
+                    log, TimeSpan.FromMinutes(1), ct);
+                using var validation = JsonDocument.Parse(File.ReadAllBytes(report));
+                var result = validation.RootElement;
+                if (result.GetProperty("schemaVersion").GetInt32() != 1 || !result.GetProperty("success").GetBoolean() ||
+                    result.GetProperty("command").GetString() != "validate" ||
+                    !FileOps.HashEquals(result.GetProperty("patchInfoSha256").GetString(), FileOps.Hash(manifest)))
+                    throw new InvalidDataException("The staged ModPatch definition was not validated by its engine.");
+                File.Delete(report);
+            }
             incoming = incoming with { DefinitionHash = origin.DefinitionHash, DefinitionRevision = origin.DefinitionRevision };
             FileOps.WriteJson(FileOps.SafePath(stage, OriginFile), incoming);
 
@@ -460,7 +494,7 @@ public sealed class PersistentTools
 
     private string ExtractPackage(string name)
     {
-        using var resource = localPackage?.Invoke(name) ?? throw MissingPackage();
+        using var resource = localPackage?.Invoke(name) ?? throw new MissingPackageException();
         string zip = Scratch("local-modpatch") + ".zip";
         WriteResource(zip, resource, null);
         try

@@ -653,6 +653,303 @@ public sealed class PersistentGameTests
         Assert.False(File.Exists(receiptPath));
     }
 
+    [Fact]
+    public void RuntimeArgumentsMatchTheBootstrapAndOnlyChangeTheFallbackChild()
+    {
+        using var game = NewRecordGame();
+        var inherited = Environment.GetEnvironmentVariable("MELONLOADER_LOADED");
+        var normal = GameArguments.StartInfo(game.Root, game.Root, ["-NO-MODS=false"]);
+        normal.Environment.TryGetValue("MELONLOADER_LOADED", out var normalMarker);
+        Assert.Equal(inherited, normalMarker);
+        foreach (string flag in new[] { "-no-mods", "--No-Mods", "--NO-MODS=false", "-No-MoDs=", "--no-mods=1" })
+            Assert.Throws<PatchFallbackUnavailableException>(() =>
+                GameArguments.StartInfo(game.Root, game.Root, ["--", flag], skipPatch: true));
+        string[] nearMiss = ["--no-mods-disabled", "---no-mods", "no-mods", "--option=--no-mods"];
+        var runtime = GameArguments.StartInfo(game.Root, game.Root, nearMiss, skipPatch: true);
+        Assert.Equal(nearMiss, runtime.ArgumentList.Skip(1));
+        Assert.False(runtime.Environment.ContainsKey("MELONLOADER_LOADED"));
+        Assert.Equal(inherited, Environment.GetEnvironmentVariable("MELONLOADER_LOADED"));
+    }
+
+    [Fact]
+    public void RuntimeStartupChecksOnlyTheFirstEffectiveLoaderDirectory()
+    {
+        using var game = NewRecordGame();
+        using var alternate = new TestGame();
+        void Check(params string[] args) => GameArguments.StartInfo(game.Root, game.Root, args, skipPatch: true);
+        Assert.Throws<PatchFallbackUnavailableException>(() => Check("--melonloader.basedir", "Mods"));
+        Assert.Throws<PatchFallbackUnavailableException>(() => Check("-MELONLOADER.BASEDIR=" + alternate.Root));
+        alternate.Write(RuntimeInstallation.CompatibilityLayer, [1, 2, 3]);
+        Check("--melonloader.basedir", alternate.Root, "--melonloader.basedir=Mods");
+        Check("--melonloader.basedir=nonexistent", "--melonloader.basedir=Mods");
+        Check("--melonloader.basedir", "--other");
+        game.Write("Mods/" + RuntimeInstallation.CompatibilityLayer, [3, 2, 1]);
+        Check("-melonloader.basedir=Mods");
+    }
+
+    [Fact]
+    public void OnlyTheLaunchDecisionCanForwardSkipPatch()
+    {
+        var args = GameArguments.Parse(["--skip-patch", "--modlaunch-no-check-updates", "--", "--skip-patch", "-foo"]);
+        Assert.Equal(UpdatePolicy.Offline, args.Updates);
+        Assert.Equal(new[] { "--", "-foo" }, args.GameArguments);
+        using var game = new TestGame();
+        var normal = GameArguments.StartInfo(game.Root, game.Root, ["--skip-patch", "--no-mods"]);
+        Assert.Equal(new[] { "--no-mods" }, normal.ArgumentList);
+        var runtime = GameArguments.StartInfo(game.Root, game.Root, args.GameArguments, preloadWind: true, skipPatch: true);
+        Assert.Equal(new[] { "--skip-patch", "--", "-foo" }, runtime.ArgumentList);
+        Assert.Equal("1", runtime.Environment["SCPSL_PRELOAD_WIND"]);
+        Assert.Throws<PatchFallbackUnavailableException>(() =>
+            GameArguments.StartInfo(game.Root, game.Root, ["--no-mods"], skipPatch: true));
+#if DEBUG
+        var debug = GameArguments.Parse(["--modlaunch-dev-patch-fail", "--modlaunch-dev-no-layer"]);
+        Assert.True(debug.SimulatePatchFailure && debug.SimulateMissingLayer);
+        Assert.Empty(debug.GameArguments);
+        Assert.Throws<ArgumentException>(() => GameArguments.Parse(["--modlaunch-dev-patch-fail", "--modlaunch-patch"]));
+#else
+        string[] flags = ["--modlaunch-dev-patch-fail", "--modlaunch-dev-no-layer"];
+        Assert.Equal(flags, GameArguments.Parse(flags).GameArguments);
+#endif
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailedLaunchPatchInstallsPlayerWithoutMarkingSuccessAndCanRetryOrRestore(bool workerAvailable)
+    {
+        using var game = NewRecordGame();
+        using var feed = new ModdingFeed();
+        using var http = new HttpClient(feed);
+        string PathOf(string path) => Path.Combine(game.Root, path);
+        var messages = new List<string>();
+        var tools = new PersistentTools(PathOf(".modlaunch"), http,
+            workerAvailable ? name => File.OpenRead(ModdingFeed.Vendor("ModPatch", name)) : null,
+            messages.Add, _ => StampedTools.ModPatchVersion);
+        await ModdingFeed.InstallOffline(game, tools.Modding);
+        int attempts = 0;
+        var installer = new PersistentInstallation(game.Root, tools, "launcher", messages.Add,
+            () => new HostRuntimeInfo(game.Root, PathOf("host/fxr/6/hostfxr.dll"), new Version(6, 0)),
+            async (_, arguments, _, _, _, _, _) =>
+            {
+                Assert.Equal(game.Originals[Assembly], File.ReadAllBytes(PathOf(Assembly)));
+                Assert.Equal(game.Originals["SCPSL.exe"], File.ReadAllBytes(PathOf("SCPSL.exe")));
+                if (++attempts == 1) throw new IOException("Failed to locate required pattern.");
+                var options = arguments.ToArray();
+                string Value(string name) => options[Array.IndexOf(options, name) + 1];
+                await ApplyPatch(game, Value("--result"), selected: StampedTools with
+                {
+                    ModPatchVersion = Value("--modpatch-version"), PatchInfoSha256 = Value("--patch-info-sha256")
+                }, player: File.ReadAllBytes(Value("--clean-launcher")));
+                return "";
+            });
+        Task<GameFileBackup.RuntimeFallback?> Prepare() =>
+            installer.PrepareAsync(false, true, LoaderMode.Standalone, UpdatePolicy.Offline, _ => false, default);
+        var backup = new GameFileBackup(game.Root);
+        var fallback = Assert.IsType<GameFileBackup.RuntimeFallback>(await Prepare());
+        Assert.Contains(messages, m => m.Contains("ERROR:") &&
+            m.Contains(workerAvailable ? "Failed to locate required pattern" : "No verified ModPatch package"));
+        Assert.Contains(messages, m => m.Contains("--skip-patch"));
+        Assert.Empty(feed.Requests);
+        Assert.False(File.Exists(PathOf(PersistentInstallation.PendingRuntimePath)));
+        Assert.Equal(game.Originals[Assembly], File.ReadAllBytes(PathOf(Assembly)));
+        Assert.Equal(ModdingFeed.Player("player"), File.ReadAllBytes(PathOf("SCPSL.exe")));
+        Assert.False(LauncherInspection.InspectInstallation(game.Root).IsPatched);
+        Assert.True(LauncherInspection.InspectInstallation(game.Root).CanUnpatch);
+        Assert.Throws<IOException>(() => backup.VerifyLaunch(messages.Add));
+        game.Write(RuntimeInstallation.CompatibilityLayer, [1, 2, 3]);
+        backup.VerifyLaunch(messages.Add, fallback: fallback);
+        File.Delete(PathOf(RuntimeInstallation.CompatibilityLayer));
+        var error = Assert.Throws<PatchFallbackUnavailableException>(() => backup.VerifyLaunch(messages.Add, fallback: fallback));
+        Assert.Contains("Reinstall the full SCPSL-ModLaunch package", error.Message);
+        if (workerAvailable)
+        {
+            Assert.Null(await Prepare());
+            Assert.Null(await Prepare());
+            Assert.Equal(2, attempts);
+            backup.VerifyLaunch(messages.Add);
+            Assert.Throws<IOException>(() => backup.VerifyLaunch(messages.Add, fallback: fallback));
+            Assert.True(LauncherInspection.InspectInstallation(game.Root).IsPatched);
+        }
+        Assert.True(backup.Restore(_ => false));
+        foreach (var original in game.Originals)
+            Assert.Equal(original.Value, File.ReadAllBytes(PathOf(original.Key)));
+    }
+
+    [Theory]
+    [InlineData("unverified")]
+    [InlineData("cancel")]
+    [InlineData("receipt")]
+    [InlineData("upstream")]
+    [InlineData("maintenance")]
+    public async Task RuntimeFallbackRejectsUnsafeOrIneligibleFailures(string cause)
+    {
+        using var game = NewRecordGame();
+        var backup = new GameFileBackup(game.Root);
+        Task Fail(string receipt, string _)
+        {
+            if (cause == "cancel") throw new OperationCanceledException();
+            if (cause == "unverified") game.Write(Metadata, [0]);
+            if (cause == "receipt") FileOps.WriteJson(receipt, new PatchResult());
+            throw new IOException("Injected worker failure.");
+        }
+        var mode = cause == "upstream" ? LoaderMode.Upstream : LoaderMode.Standalone;
+        var tools = StampedTools.WithPlayer(Tools, mode);
+        Task Prepare() => cause == "maintenance" ? backup.PatchAsync(true, tools, Fail) :
+            backup.PrepareLaunchAsync(tools, "unused", Tools, mode, Fail, _ => { }, default);
+        switch (cause)
+        {
+            case "unverified": Assert.Contains("unverified changes", (await Assert.ThrowsAsync<IOException>(Prepare)).Message); break;
+            case "cancel": await Assert.ThrowsAsync<OperationCanceledException>(Prepare); break;
+            case "receipt": await Assert.ThrowsAsync<InvalidDataException>(Prepare); break;
+            case "upstream": await Assert.ThrowsAsync<PatchFallbackUnavailableException>(Prepare); break;
+            case "maintenance": Assert.Equal("Injected worker failure.", (await Assert.ThrowsAsync<IOException>(Prepare)).Message); break;
+        }
+        Assert.Equal(game.Originals["SCPSL.exe"], File.ReadAllBytes(Path.Combine(game.Root, "SCPSL.exe")));
+    }
+
+    [Fact]
+    public async Task FallbackRollsBackOnlyProvenEngineWritesAndKeepsBothGenerationsOfGameFiles()
+    {
+        using var game = NewRecordGame();
+        var backup = new GameFileBackup(game.Root);
+        string PathOf(string relative) => Path.Combine(game.Root, relative);
+        var player = ModdingFeed.Player("player");
+        var tools = StampedTools.WithPlayer(PersistentTools.Hash(player));
+        await backup.PatchAsync(true, tools, (receipt, _) => ApplyPatch(game, receipt, selected: tools, player: player));
+        var updated = new Dictionary<string, byte[]>
+        {
+            [Assembly] = [.. game.Originals[Assembly], 42],
+            [Metadata] = [1, 2, 3, 4],
+            ["SCPSL.exe"] = [.. game.Originals["SCPSL.exe"], 13]
+        };
+        foreach (var file in updated) game.Write(file.Key, file.Value);
+        game.Write("staged.exe", player);
+        game.Write(RuntimeInstallation.CompatibilityLayer, [1]);
+        game.Write(RuntimeInstallation.Bootstrap, [2]);
+        var fallback = await backup.PrepareLaunchAsync(tools, PathOf("staged.exe"), tools.PlayerSha256!,
+            LoaderMode.Standalone, (receipt, _) =>
+            {
+                string path = PathOf(Assembly);
+                string before = FileOps.Hash(path);
+                game.Write(Assembly, [4, 3, 2, 1]);
+                FileOps.WriteJson(receipt + ".engine.json", new
+                {
+                    schemaVersion = 1, command = "patch", stage = "save", patches = new[] { new { status = "applied" } },
+                    modifiedFiles = new[] { new { path, beforeSha256 = before, afterSha256 = FileOps.Hash(path) } }
+                });
+                throw new IOException("Worker stopped during save.");
+            }, _ => { }, default);
+        Assert.NotNull(fallback);
+        backup.CompleteInstallation(fallback);
+        backup.VerifyLaunch(_ => { }, fallback: fallback);
+        foreach (var file in updated)
+        {
+            Assert.Equal(game.Originals[file.Key], File.ReadAllBytes(PathOf(".modlaunch/backup/" + file.Key)));
+            string current = file.Key == "SCPSL.exe"
+                ? Assert.Single(Directory.GetFiles(PathOf(".modlaunch/backup-history"), "SCPSL.exe", SearchOption.AllDirectories))
+                : PathOf(file.Key);
+            Assert.Equal(file.Value, File.ReadAllBytes(current));
+        }
+        game.Write(Metadata, [99]);
+        Assert.Throws<IOException>(() => backup.VerifyLaunch(_ => { }, fallback: fallback));
+
+        game.Write(Metadata, updated[Metadata]);
+        backup = new GameFileBackup(game.Root);
+        Assert.Null(await backup.PrepareLaunchAsync(tools, PathOf("staged.exe"), tools.PlayerSha256!,
+            LoaderMode.Standalone, (receipt, _) =>
+            {
+                foreach (var file in updated) Assert.Equal(file.Value, File.ReadAllBytes(PathOf(file.Key)));
+                return ApplyPatch(game, receipt, selected: tools, player: player);
+            }, _ => { }, default));
+        Assert.True(backup.Restore(_ => false));
+        foreach (var file in updated)
+        {
+            Assert.Equal(file.Value, File.ReadAllBytes(PathOf(file.Key)));
+            Assert.Equal(file.Value, File.ReadAllBytes(PathOf(".modlaunch/backup/" + file.Key)));
+        }
+        Assert.Contains(Directory.GetFiles(PathOf(".modlaunch/backup-history"), "SCPSL.exe", SearchOption.AllDirectories),
+            path => File.ReadAllBytes(path).SequenceEqual(game.Originals["SCPSL.exe"]));
+    }
+
+    [Theory]
+    [InlineData("repeat")]
+    [InlineData("missing-player")]
+    [InlineData("interrupted")]
+    [InlineData("tamper")]
+    [InlineData("new-player")]
+    [InlineData("new-assembly")]
+    [InlineData("new-unity")]
+    [InlineData("restore")]
+    public async Task RetryUsesOnlyTheVerifiedFallbackExecutableForTheSameUpdate(string scenario)
+    {
+        using var game = NewRecordGame();
+        string PathOf(string path) => Path.Combine(game.Root, path);
+        const string exe = "SCPSL.exe";
+        var player = ModdingFeed.Player("player");
+        var tools = StampedTools.WithPlayer(PersistentTools.Hash(player));
+        var backup = new GameFileBackup(game.Root);
+        backup.Create();
+        game.Write("staged.exe", player);
+        byte[] updated = [.. game.Originals[exe], 42];
+        game.Write(exe, updated);
+        game.Write(Assembly, [.. game.Originals[Assembly], 42]);
+        Task<GameFileBackup.RuntimeFallback?> Fallback() => new GameFileBackup(game.Root).PrepareLaunchAsync(
+            null, PathOf("staged.exe"), tools.PlayerSha256!, LoaderMode.Standalone,
+            (_, _) => throw new InvalidOperationException("No worker available."), _ => { }, default);
+        Assert.NotNull(await Fallback());
+        string Archive() => Assert.Single(Directory.GetFiles(PathOf(".modlaunch/backup-history"), exe, SearchOption.AllDirectories));
+        byte[] expected = updated;
+        switch (scenario)
+        {
+            case "repeat":
+                Assert.NotNull(await Fallback());
+                Assert.Equal(updated, File.ReadAllBytes(Archive()));
+                break;
+            case "missing-player":
+                File.Delete(PathOf(exe));
+                break;
+            case "interrupted":
+                await Assert.ThrowsAsync<OperationCanceledException>(() => backup.PatchAsync(true, tools, (_, _) =>
+                {
+                    Assert.Equal(updated, File.ReadAllBytes(PathOf(exe)));
+                    throw new OperationCanceledException();
+                }));
+                break;
+            case "tamper":
+                File.WriteAllBytes(Archive(), [0]);
+                await Assert.ThrowsAsync<InvalidDataException>(Fallback);
+                Assert.Equal(player, File.ReadAllBytes(PathOf(exe)));
+                Assert.Equal(game.Originals[exe], File.ReadAllBytes(PathOf(".modlaunch/backup/" + exe)));
+                File.WriteAllBytes(Archive(), updated);
+                break;
+            case "new-player":
+                expected = [.. updated, 55];
+                game.Write(exe, expected);
+                break;
+            case "new-assembly":
+                game.Write(Assembly, [.. game.Originals[Assembly], 55]);
+                expected = game.Originals[exe];
+                break;
+            case "new-unity":
+                game.Write("UnityPlayer.dll", [55]);
+                expected = game.Originals[exe];
+                break;
+            case "restore":
+                Assert.True(backup.Restore(_ => true));
+                expected = game.Originals[exe];
+                break;
+        }
+        backup = new GameFileBackup(game.Root);
+        await backup.PatchAsync(true, tools, (receipt, _) =>
+        {
+            Assert.Equal(expected, File.ReadAllBytes(PathOf(exe)));
+            Assert.Equal(game.Originals[exe], File.ReadAllBytes(PathOf(".modlaunch/backup/" + exe)));
+            return ApplyPatch(game, receipt, selected: tools, player: player);
+        });
+        Assert.True(backup.Restore(_ => false));
+        Assert.Equal(expected, File.ReadAllBytes(PathOf(exe)));
+    }
+
     internal static TestGame NewRecordGame()
     {
         var game = new TestGame();

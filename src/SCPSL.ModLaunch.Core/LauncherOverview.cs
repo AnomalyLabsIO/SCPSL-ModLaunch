@@ -25,6 +25,7 @@ public sealed record LauncherInstallationOverview(string GameDirectory, string P
     string? MelonLoaderVersion, string? ModPatchVersion, bool HasBackup, bool HasLegacySession, IReadOnlyList<string> Details)
 {
     public bool IsPatched => PatchState == "Patched";
+    public bool CanUnpatch => IsPatched || PatchState is "Runtime fallback" or "Version edited" or "Reverted edit";
 }
 
 /// <summary>Reads existing preparation/session evidence without preparing, patching, or reorganizing files.</summary>

@@ -33,7 +33,7 @@ public sealed class PersistentToolsTests
         });
         using var http = new HttpClient(transport);
         var tools = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), http, null, _ => { }, _ => ProductVersion);
-        var error = await Assert.ThrowsAsync<IOException>(() => tools.ResolvePatchAsync(false, _ => false, default));
+        var error = await Assert.ThrowsAsync<PersistentTools.MissingPackageException>(() => tools.ResolvePatchAsync(false, _ => false, default));
         Assert.Contains("SCPSL-ModLaunch ZIP", error.Message);
         Assert.Empty(transport.Requests);
         var selected = await tools.ResolvePatchAsync(true, _ => false, default);
@@ -73,10 +73,161 @@ public sealed class PersistentToolsTests
         });
         using var http = new HttpClient(transport);
         var tools = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), http, null, _ => { }, _ => ProductVersion);
-        var failure = await Record.ExceptionAsync(() => tools.ResolvePatchAsync(true, _ => false, default));
-        Assert.True(failure is IOException or InvalidDataException);
+        await Assert.ThrowsAsync<InvalidDataException>(() => tools.ResolvePatchAsync(true, _ => false, default));
         Assert.False(Directory.Exists(Path.Combine(game.Root, ".modlaunch/tools/ModPatch")));
     }
+
+    [Theory]
+    [InlineData(UpdatePolicy.Offline, true)]
+    [InlineData(UpdatePolicy.Repair, true)]
+    [InlineData(UpdatePolicy.Repair, false)]
+    [InlineData(UpdatePolicy.Update, false)]
+    public async Task MissingDefinitionOrUnavailableInitialDownloadAllowsStandaloneLaunchOnly(UpdatePolicy policy, bool missingDefinition)
+    {
+        using var game = PersistentGameTests.NewRecordGame();
+        string PathOf(string path) => Path.Combine(game.Root, path);
+        using var transport = new Transport(uri =>
+        {
+            if (uri.AbsolutePath.EndsWith("/releases/latest")) return Json(Release("v4.0.0", new string('a', 64)));
+            if (uri.AbsolutePath.EndsWith(Archive) && policy == UpdatePolicy.Update) throw new TaskCanceledException("Request timed out.");
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        });
+        using var http = new HttpClient(transport);
+        var messages = new List<string>();
+        var tools = new PersistentTools(PathOf(".modlaunch"), http, null, messages.Add, _ => ProductVersion);
+        await ModdingFeed.InstallOffline(game, tools.Modding);
+        if (missingDefinition)
+        {
+            InstallTools(game, EnginePackage(Old, "engine", Definition("local")));
+            var installed = await tools.ResolvePatchAsync(false, _ => false, default);
+            File.Delete(Path.Combine(installed.Directory, ModPatchBundle.Manifest));
+        }
+        var installer = new PersistentInstallation(game.Root, tools, "launcher", messages.Add,
+            () => new HostRuntimeInfo(game.Root, PathOf("host/fxr/6/hostfxr.dll"), new Version(6, 0)),
+            (_, _, _, _, _, _, _) => throw new InvalidOperationException("No patch worker should run."));
+        Task<GameFileBackup.RuntimeFallback?> Prepare(bool patchOnly) =>
+            installer.PrepareAsync(patchOnly, true, LoaderMode.Standalone, policy, _ => false, default);
+
+        await Assert.ThrowsAsync<PersistentTools.MissingPackageException>(() => Prepare(true));
+        Assert.Equal(game.Originals["SCPSL.exe"], File.ReadAllBytes(PathOf("SCPSL.exe")));
+        var fallback = Assert.IsType<GameFileBackup.RuntimeFallback>(await Prepare(false));
+        new GameFileBackup(game.Root).VerifyLaunch(messages.Add, fallback: fallback);
+        Assert.Contains(messages, message => message.Contains("ERROR:") &&
+            message.Contains(missingDefinition ? "recorded ModPatch definition" : "No verified ModPatch package"));
+        if (policy == UpdatePolicy.Offline) Assert.Empty(transport.Requests);
+        else Assert.Contains(transport.Requests, uri => uri.AbsolutePath.EndsWith(missingDefinition ? ModPatchBundle.Manifest : Archive));
+        Assert.Equal(game.Originals["GameAssembly.dll"], File.ReadAllBytes(PathOf("GameAssembly.dll")));
+        Assert.False(File.Exists(PathOf(PersistentInstallation.PendingRuntimePath)));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CorruptRecordedDefinitionIsNotAnAvailabilityFailure(bool cached)
+    {
+        using var game = new TestGame();
+        InstallTools(game, EnginePackage(Old, "engine", Definition("recorded")));
+        using var transport = new Transport(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("invalid") });
+        using var http = new HttpClient(transport);
+        var tools = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), http, null, _ => { }, _ => ProductVersion);
+        var installed = await tools.ResolvePatchAsync(false, _ => false, default);
+        File.Delete(Path.Combine(installed.Directory, ModPatchBundle.Manifest));
+        if (cached) game.Write($".modlaunch/downloads/patchinfo-{installed.PatchInfoSha256}.json", [1]);
+        await Assert.ThrowsAsync<InvalidDataException>(() => tools.ResolvePatchAsync(
+            cached ? UpdatePolicy.Offline : UpdatePolicy.Repair, _ => false, default));
+    }
+
+    [Theory]
+    [InlineData("inventory")]
+    [InlineData("executable")]
+    [InlineData("version")]
+    [InlineData("cache")]
+    [InlineData("recovery")]
+    public async Task FailedEngineIntegrityIsNotMissingPackage(string defect)
+    {
+        using var game = new TestGame();
+        byte[] remote = EnginePackage(New, "engine", Definition("release"));
+        string digest = PersistentTools.Hash(remote);
+        bool installed = false;
+        using var transport = new Transport(uri =>
+        {
+            if (uri.AbsolutePath.EndsWith("/releases/latest")) return Json(Release("v4.0.0", digest));
+            Assert.EndsWith(Archive, uri.AbsolutePath);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(installed ? [1] : remote) };
+        });
+        using var http = new HttpClient(transport);
+        string cache = Path.Combine(game.Root, ".modlaunch");
+        var tools = new PersistentTools(cache, http, null, _ => { }, _ => installed && defect == "version" ? null : ProductVersion);
+        var selected = await tools.ResolvePatchAsync(UpdatePolicy.Repair, _ => false, default);
+        installed = true;
+        string exe = Path.Combine(selected.Directory, ModPatchBundle.Executable);
+        string archive = Path.Combine(cache, "downloads", $"ModPatch-{digest}.zip");
+        switch (defect)
+        {
+            case "inventory": File.WriteAllText(Path.Combine(selected.Directory, "bundle.json"), "{"); break;
+            case "executable": File.WriteAllText(exe, "changed"); break;
+            case "cache": File.Delete(exe); File.WriteAllBytes(archive, [1]); break;
+            case "recovery": File.Delete(exe); File.Delete(archive); break;
+        }
+        await Assert.ThrowsAsync<InvalidDataException>(() => tools.ResolvePatchAsync(
+            defect == "recovery" ? UpdatePolicy.Repair : UpdatePolicy.Offline, _ => false, default));
+    }
+
+    [Fact]
+    public async Task CancellingTheInitialPackageDownloadDoesNotSelectFallback()
+    {
+        using var game = new TestGame();
+        using var cancellation = new CancellationTokenSource();
+        using var transport = new Transport(uri =>
+        {
+            if (uri.AbsolutePath.EndsWith("/releases/latest")) return Json(Release("v4.0.0", new string('a', 64)));
+            Assert.EndsWith(Archive, uri.AbsolutePath);
+            cancellation.Cancel();
+            throw new OperationCanceledException(cancellation.Token);
+        });
+        using var http = new HttpClient(transport);
+        var tools = new PersistentTools(Path.Combine(game.Root, ".modlaunch"), http, _ => { });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tools.ResolvePatchAsync(UpdatePolicy.Repair, _ => false, cancellation.Token));
+    }
+
+#if DEBUG
+    [Fact]
+    public async Task SimulatedRefusalPinsTheRealPatchIdentityAndOrdinaryRetryFinishesInstallation()
+    {
+        using var game = PersistentGameTests.NewRecordGame();
+        using var feed = new ModdingFeed();
+        using var http = new HttpClient(feed);
+        string PathOf(string path) => Path.Combine(game.Root, path);
+        InstallTools(game, EnginePackage(Old, "engine", Definition("local")));
+        var tools = new PersistentTools(PathOf(".modlaunch"), http, null, _ => { }, _ => ProductVersion);
+        await ModdingFeed.InstallOffline(game, tools.Modding);
+        var player = ModdingFeed.Player("player");
+        var selected = (await tools.ResolvePatchAsync(false, _ => false, default)).WithPlayer(PersistentTools.Hash(player));
+        int attempts = 0;
+        Task<GameFileBackup.RuntimeFallback?> Prepare(bool simulate) =>
+            new PersistentInstallation(game.Root, tools, "launcher", _ => { },
+                () => new HostRuntimeInfo(game.Root, PathOf("host/fxr/6/hostfxr.dll"), new Version(6, 0)),
+                async (_, arguments, _, _, _, _, _) =>
+                {
+                    attempts++;
+                    var receipt = arguments.SkipWhile(arg => arg != "--result").Skip(1).First();
+                    await PersistentGameTests.ApplyPatch(game, receipt, selected: selected, player: player);
+                    return "";
+                })
+            {
+                SimulatePatchFailure = simulate, SimulateMissingLayer = simulate
+            }.PrepareAsync(false, true, LoaderMode.Standalone, UpdatePolicy.Offline, _ => false, default);
+
+        string pending = PathOf(PersistentInstallation.PendingRuntimePath);
+        await Assert.ThrowsAsync<PatchFallbackUnavailableException>(() => Prepare(true));
+        Assert.Equal(selected.Fingerprint, RuntimeRelease.ReadPending(pending).PatchFingerprint);
+        Assert.Null(await Prepare(false));
+        Assert.Equal(1, attempts);
+        Assert.False(File.Exists(pending));
+        new GameFileBackup(game.Root).VerifyLaunch(_ => { });
+        await Assert.ThrowsAsync<PatchFallbackUnavailableException>(() => Prepare(true));
+    }
+#endif
 
     [Fact]
     public async Task UpdatesOffKeepsTheVerifiedEngineAndHashesTheExactLocalDefinitionBytes()

@@ -17,6 +17,10 @@ If you start ModLaunch in the live Steam game folder or a subfolder, choose **No
 
 **Launch** keeps verified originals under `.modlaunch`, patches the game and starts it with the selected loader. It reuses verified local packages and fetches missing components as needed. Pressing Enter also launches without requesting upgrades.
 
+With **New MelonLoader** selected, Launch and Update and launch can recover from a failed ModPatch attempt. ModLaunch logs the error, verifies the restored game files and checks for the SCP:SL compatibility layer. It passes `--skip-patch` to the player for that launch only. The layer must complete the required offline setup before play. The next launch retries ModPatch. **Unpatch** can undo the installation after a runtime fallback.
+
+If the layer is missing and cannot be installed, reinstall the full SCPSL-ModLaunch ZIP. Upstream MelonLoader and the Patch action require a successful patch. Unexplained file changes, damaged backups and cancelled operations still stop startup.
+
 **Update and launch** is the button beside Launch. On startup and when you change loaders, ModLaunch checks release metadata in the background without downloading packages. A spinning wheel means the check is running. A download arrow means an update, installation or repair is available. A warning means a check failed. A checkmark means everything is current. Hover over the button for details. Launch works independently of this check.
 
 Click the button to check again, update the selected components and start the game. ModPatch and its patch definitions are checked separately. A launcher update is staged before the game starts and installed after it exits.
@@ -26,7 +30,7 @@ Click the button to check again, update the selected components and start the ga
 - **Checked** is the default. The [standalone loader](https://github.com/AnomalyLabsIO/MelonLoader/releases/tag/standalone-latest) and [SCPSL.Modding Minimal](https://github.com/AnomalyLabsIO/SCPSL.Modding/releases/tag/snapshot-latest) update independently. Minimal supplies the player and FastResources. The player loads `MelonLoader/net6/MelonLoader.Bootstrap.dll` directly.
 - **Unchecked** uses [upstream MelonLoader v0.7.5](https://github.com/LavaGang/MelonLoader/releases/tag/v0.7.5) with `winhttp.dll` and ModPatch’s matching clean Unity player for troubleshooting. ModLaunch installs only the SCP:SL compatibility layer from the standalone bundle alongside upstream. Update and launch checks both LavaGang’s stable releases and the standalone bundle for that layer. ModLaunch restores FastResources changes first and remembers your preference for switching back.
 
-Both loaders read `GameCore.Version` before checking plugins and mods. On upstream the layer only sets the game version. The startup banner may still say `UNKNOWN` or show an older version. Check the later `GameCore.Version` line in `MelonLoader/Latest.log` for the value used by mod compatibility checks.
+Both loaders read `GameCore.Version` before checking plugins and mods. On upstream the layer also installs offline HTTP handling when SL-AC is absent. Runtime patch fallback requires the standalone loader. The startup banner may still say `UNKNOWN` or show an older version. Check the later `GameCore.Version` line in `MelonLoader/Latest.log` for the value used by mod compatibility checks.
 
 ModLaunch removes the other loader’s entry point before activation and keeps displaced files in `.modlaunch/runtime-history` or `.modlaunch/proxy-history`. Switching can trigger interop assembly regeneration.
 
@@ -57,7 +61,7 @@ Copy compatible files into the `Mods`, `Plugins`, `UserLibs` and `UserData` fold
 | `--modlaunch-check-updates` | Check for updates before Launch or Patch. Patch only prepares the player and game files. |
 | `--modlaunch-no-check-updates` | Use local ModLaunch components only, even if a required package is missing. |
 
-Game arguments are forwarded during Launch. Put any literal launcher-style argument after `--`. Scripts using retired staged-launch flags receive an error.
+Game arguments are forwarded during Launch. Put any literal launcher-style argument after `--`. ModLaunch reserves `--skip-patch` and removes any supplied copies, even after `--`. Scripts using retired staged-launch flags receive an error.
 
 ## Downloads
 

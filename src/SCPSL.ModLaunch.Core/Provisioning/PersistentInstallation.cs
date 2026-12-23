@@ -9,6 +9,10 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, s
     private readonly GameFileBackup backup = new(root);
     private readonly Func<HostRuntimeInfo> resolveHost = HostRuntime.Resolve;
     private readonly RunTool runTool = ToolRunner.RunAsync;
+#if DEBUG
+    public bool SimulatePatchFailure { get; init; }
+    public bool SimulateMissingLayer { get; init; }
+#endif
 
     internal PersistentInstallation(string root, PersistentTools tools, string launcherPath, Action<string> log,
         Func<HostRuntimeInfo> resolveHost, RunTool runTool)
@@ -18,7 +22,7 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, s
         this.runTool = runTool;
     }
 
-    public async Task PrepareAsync(bool patchOnly, bool createBackup, LoaderMode mode, UpdatePolicy policy,
+    public async Task<GameFileBackup.RuntimeFallback?> PrepareAsync(bool patchOnly, bool createBackup, LoaderMode mode, UpdatePolicy policy,
         Func<string, bool> confirm, CancellationToken ct)
     {
         backup.EnsureIdle();
@@ -37,35 +41,52 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, s
         if (pending != null)
         {
             log($"Completing the interrupted {pending.Mode} installation.");
-            await InstallAsync(pending.Mode, pending, policy == UpdatePolicy.Offline ? policy : UpdatePolicy.Repair);
-            if (pending.Mode == mode) return;
+            var resumed = await InstallAsync(pending.Mode, pending, policy == UpdatePolicy.Offline ? policy : UpdatePolicy.Repair);
+            if (pending.Mode == mode) return resumed;
         }
-        await InstallAsync(mode, null, policy);
+        return await InstallAsync(mode, null, policy);
 
-        async Task InstallAsync(LoaderMode target, RuntimeRelease? resume, UpdatePolicy updates)
+        async Task<GameFileBackup.RuntimeFallback?> InstallAsync(LoaderMode target, RuntimeRelease? resume, UpdatePolicy updates)
         {
-            await PrepareRuntimeAsync(patchOnly, createBackup, target, updates, resume, confirm, ct);
-            if (patchOnly) return;
+            var fallback = await PrepareRuntimeAsync(patchOnly, createBackup, target, updates, resume, confirm, ct);
+            if (patchOnly) return null;
             File.Delete(pendingPath);
             File.Delete(legacyPending);
+            return fallback;
         }
     }
 
-    private async Task PrepareRuntimeAsync(bool patchOnly, bool createBackup, LoaderMode mode, UpdatePolicy policy,
+    private async Task<GameFileBackup.RuntimeFallback?> PrepareRuntimeAsync(bool patchOnly, bool createBackup, LoaderMode mode, UpdatePolicy policy,
         RuntimeRelease? pending, Func<string, bool> confirm, CancellationToken ct)
     {
         bool upstream = mode == LoaderMode.Upstream;
         string? unity = upstream ? tools.UnityVersion(root) : null;
         var package = upstream ? null : await tools.Modding.ResolveAsync(ModdingSource.Snapshot, pending?.Modding, policy, ct);
-        var loader = patchOnly ? null : await tools.Modding.ResolveAsync(upstream ? ModdingSource.Official : ModdingSource.Loader,
-            pending?.MelonLoader, policy, ct);
+        ModdingPackage? loader = null;
+        try
+        {
+            if (!patchOnly) loader = await tools.Modding.ResolveAsync(upstream ? ModdingSource.Official : ModdingSource.Loader,
+                pending?.MelonLoader, policy, ct);
+        }
+        catch (Exception ex) when (!upstream && ex is IOException or InvalidDataException &&
+            !File.Exists(FileOps.SafePath(root, RuntimeInstallation.CompatibilityLayer)))
+        {
+            throw new PatchFallbackUnavailableException($"Cannot install the missing SCP:SL compatibility layer. {ex.Message}", ex);
+        }
         var compatibility = !upstream || patchOnly ? null : await tools.Modding.ResolveAsync(
             ModdingSource.Loader, pending?.Compatibility, policy, ct, forUpstreamLayer: true);
         string? compatibilityDigest = compatibility?.Release.ArchiveSha256;
-        var patch = await tools.ResolvePatchAsync(policy, confirm, ct, unity);
-        var clean = upstream ? ModPatchBundle.Read(patch.Directory, verifyPackage: false).CleanPlayer(patch.Directory, unity!) : null;
-        var selected = patch.WithPlayer(clean?.Sha256 ?? package!.PlayerSha256, mode);
-        if (pending?.PatchFingerprint != null && !FileOps.HashEquals(selected.Fingerprint, pending.PatchFingerprint))
+        PatchTools? patch = null;
+        try { patch = await tools.ResolvePatchAsync(policy, confirm, ct, unity); }
+        catch (PersistentTools.MissingPackageException ex) when (!patchOnly && pending?.PatchFingerprint == null)
+        {
+            log($"ERROR: {ex.Message}");
+            if (upstream) throw new PatchFallbackUnavailableException("The upstream loader requires the ModPatch package.");
+        }
+        var clean = upstream ? ModPatchBundle.Read(patch!.Directory, verifyPackage: false).CleanPlayer(patch.Directory, unity!) : null;
+        string playerHash = clean?.Sha256 ?? package!.PlayerSha256;
+        var selected = patch?.WithPlayer(playerHash, mode);
+        if (pending?.PatchFingerprint != null && !FileOps.HashEquals(selected?.Fingerprint, pending.PatchFingerprint))
             throw new IOException("The patch tools or player changed during an interrupted installation. Restore before switching.");
         var runtime = resolveHost();
         string work = FileOps.SafePath(cache, $"temporary/runtime-{Guid.NewGuid():N}");
@@ -75,7 +96,7 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, s
             string player = FileOps.SafePath(work, ModdingPackage.Player);
             if (clean != null)
             {
-                FileOps.CopyVerified(FileOps.SafePath(patch.Directory, clean.RelativePath), player, clean.Sha256);
+                FileOps.CopyVerified(FileOps.SafePath(patch!.Directory, clean.RelativePath), player, clean.Sha256);
                 using var stream = File.OpenRead(player);
                 if (!FileOps.HashEquals(ModdingPackage.VerifyPlayer(stream), clean.Sha256))
                     throw new InvalidDataException("The staged ModPatch player changed.");
@@ -98,26 +119,41 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, s
             if (createBackup && !backup.IsAvailable()) backup.Create();
             // A failed audio restore must leave the user free to stay on standalone.
             if (upstream) await new FastResources(root, log, runTool, resolveHost).UninstallAsync(ct, tools, policy);
-            if (loader != null && !current.Complete && (pending == null || upstream && pending.Compatibility == null))
-                FileOps.WriteJson(FileOps.SafePath(root, PendingRuntimePath),
-                    new RuntimeRelease(package?.Release, loader.Release, mode, selected.Fingerprint, compatibility?.Release));
             if (upstream) RuntimeInstallation.RetireBootstrap(root, log);
-            await backup.PatchAsync(createBackup, selected, async (receipt, originalMetadata) =>
+            async Task RunPatchAsync(string receipt, string originalMetadata)
             {
                 log(upstream ? "Applying ModPatch with the matching clean Unity player." :
                     "Applying ModPatch with the verified SCPSL.Modding player.");
+#if DEBUG
+                if (SimulatePatchFailure) throw new IOException("Simulated ModPatch worker failure.");
+#endif
                 await runTool(launcherPath,
-                    [WorkerArgument, "--game-dir", root, "--tool-dir", selected.Directory,
+                    [WorkerArgument, "--game-dir", root, "--tool-dir", selected!.Directory,
                      "--patch-revision", selected.DefinitionRevision, "--result", receipt,
                      "--loader-mode", mode.ToString(), "--clean-launcher", player, "--clean-launcher-sha256", selected.PlayerSha256!,
                      "--modpatch-version", selected.ModPatchVersion, "--patch-info-sha256", selected.PatchInfoSha256,
                      "--original-metadata", originalMetadata],
                     root, runtime.DotnetRoot, log, TimeSpan.FromMinutes(12), ct);
-            });
-            if (loader == null) return;
+            }
+            if (loader == null)
+            {
+                await backup.PatchAsync(createBackup, selected!, RunPatchAsync);
+                return null;
+            }
+            bool forcePatch = false;
+#if DEBUG
+            // Bypass receipt reuse without changing the identity pinned for recovery.
+            forcePatch = SimulatePatchFailure && selected != null;
+#endif
+            var fallback = await backup.PrepareLaunchAsync(selected, player, playerHash, mode, RunPatchAsync, log, ct, forcePatch);
 
             ct.ThrowIfCancellationRequested();
             backup.EnsureIdle();
+            // A failed upstream patch must leave the user free to switch back to
+            // standalone. Pin the loader only once installation is about to begin.
+            if (!current.Complete && (pending == null || upstream && pending.Compatibility == null))
+                FileOps.WriteJson(FileOps.SafePath(root, PendingRuntimePath),
+                    new RuntimeRelease(package?.Release, loader.Release, mode, selected?.Fingerprint, compatibility?.Release));
             foreach (string name in new[] { "Mods", "Plugins", "UserLibs", "UserData" })
                 Directory.CreateDirectory(FileOps.SafePath(root, name));
             LoaderConfig.Update(FileOps.SafePath(root, "UserData/Loader.cfg"), runtime);
@@ -133,9 +169,15 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, s
                 if (!current.Tool && package != null) log("Installed FastResources.");
             }
             ct.ThrowIfCancellationRequested();
-            backup.CompleteInstallation();
+#if DEBUG
+            if (fallback != null && SimulateMissingLayer)
+                throw new PatchFallbackUnavailableException("Simulated missing SCP:SL compatibility layer.");
+#endif
+            backup.CompleteInstallation(fallback);
             if (loader.Proxy is { } proxy) backup.InstallProxy(loader.ProxySource, proxy.Sha256);
-            backup.VerifyLaunch(log, mode);
+            backup.VerifyLaunch(log, mode, fallback);
+            if (fallback != null) log("Using the SCP:SL compatibility layer for offline runtime patching (--skip-patch).");
+            return fallback;
         }
         finally
         {

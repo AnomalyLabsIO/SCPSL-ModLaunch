@@ -33,8 +33,8 @@ internal static class GameAssemblyRecovery
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { }
         }
 
-        if (record.ConfiguredWrites.Count != record.ConfiguredPatches.Count ||
-            record.ConfiguredWrites.Count + record.VersionWrites.Count == 0)
+        // Reverting the last edit can leave only the PE resource. The complete base hash still has to match.
+        if (record.ConfiguredWrites.Count != record.ConfiguredPatches.Count)
             throw new InvalidDataException("This ModPatch record lacks the original bytes. " + CopyAdvice);
 
         try
