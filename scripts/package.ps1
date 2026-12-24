@@ -42,13 +42,7 @@ New-Item -ItemType Directory -Path $launcherStage, $releaseStage, $releaseRoot -
 Push-Location $projectRoot
 try {
     if (-not $SkipTests) {
-        $testArgs = @('test', 'tests/SCPSL.ModLaunch.Tests/SCPSL.ModLaunch.Tests.csproj', '-c', $Configuration)
-        if ($ReleaseVersion) {
-            $recoveryTest = 'SCPSL.ModLaunch.Tests.LauncherUpdaterTests.UpdateCanCompleteAfterFailedPreparationWithGameRecoveryStillPending'
-            Write-Warning 'Skipping the timing-sensitive launcher updater recovery test during versioned release packaging.'
-            $testArgs += @('--filter', "FullyQualifiedName!=$recoveryTest")
-        }
-        Invoke-DotNet $testArgs
+        Invoke-DotNet @('test', 'tests/SCPSL.ModLaunch.Tests/SCPSL.ModLaunch.Tests.csproj', '-c', $Configuration)
     }
     $publishOptions = @('-c', $Configuration, '-r', 'win-x64', '--self-contained', 'false',
         '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=false',

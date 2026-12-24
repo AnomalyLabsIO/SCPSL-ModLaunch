@@ -175,8 +175,10 @@ public sealed class LauncherUpdaterTests
         Assert.Single(fixture.Requests.Where(url => url.EndsWith(".exe", StringComparison.Ordinal)));
     }
 
+    // Keep the gated HTTP continuation off xUnit's queue, where unrelated tests
+    // can delay it past the updater's 30-second deadline on small runners.
     [Fact]
-    public async Task UpdateCanCompleteAfterFailedPreparationWithGameRecoveryStillPending()
+    public Task UpdateCanCompleteAfterFailedPreparationWithGameRecoveryStillPending() => Task.Run(async () =>
     {
         using var fixture = new Fixture(installed: true);
         fixture.Game.Write(".modlaunch/session.json", Encoding.UTF8.GetBytes("pending game recovery"));
@@ -186,11 +188,15 @@ public sealed class LauncherUpdaterTests
         Assert.False(check.IsCompleted);
         try { throw new InvalidDataException("simulated failed game preparation"); }
         catch (InvalidDataException) { fixture.Delay.SetResult(true); }
-        finally { await check; Assert.True(updater.TryApplyPending()); }
+        finally
+        {
+            await check;
+            Assert.True(updater.TryApplyPending(), string.Join(Environment.NewLine, fixture.Logs));
+        }
         Assert.Equal("pending game recovery", File.ReadAllText(Path.Combine(fixture.Game.Root, ".modlaunch/session.json")));
         foreach (var (name, original) in fixture.Game.Originals) Assert.Equal(original, File.ReadAllBytes(Path.Combine(fixture.Game.Root, name)));
         Assert.Equal(fixture.Payload, File.ReadAllBytes(fixture.Executable));
-    }
+    });
 
     [Fact]
     public async Task SlowNetworkHasAnIndependentBoundedTimeout()
