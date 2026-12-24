@@ -10,7 +10,7 @@ namespace SCPSL.ModLaunch.ModPatch.Headless;
 internal static class ForkPatchEngine
 {
     internal sealed record Prepared(Version GameVersion, string UnityVersion, int MetadataVersion,
-        bool MetadataNormalizedForParser, BundleVersionCorrection? BundleVersion, IReadOnlyList<PatchAttempt> Patches,
+        bool MetadataNormalizedForParser, BundleVersionCorrection BundleVersion, IReadOnlyList<PatchAttempt> Patches,
         IReadOnlyDictionary<string, string> VerifiedFiles);
 
     internal sealed record LivePatch(string ToolDirectory, string ReceiptPath, string ModPatchVersion, string PatchInfoSha256,
@@ -28,8 +28,8 @@ internal static class ForkPatchEngine
         using var manifestFile = File.OpenRead(manifestPath);
         if (live != null)
         {
-            if (!bundle.SupportsPatchRecord)
-                throw new InvalidDataException("The selected ModPatch bundle does not support the required GameAssembly patch record.");
+            if (!bundle.SupportsLivePatch)
+                throw new InvalidDataException("ModPatch must support GameAssembly patch records and Unity bundle-version correction.");
             using var sha256 = SHA256.Create();
             string actualHash = Convert.ToHexString(sha256.ComputeHash(manifestFile));
             if (!FileOps.HashEquals(actualHash, live.PatchInfoSha256) ||
@@ -43,7 +43,6 @@ internal static class ForkPatchEngine
             new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
         string unity = ModPatchBundle.UnityVersion(FileVersionInfo.GetVersionInfo(Path.Combine(stage, "UnityPlayer.dll")).ProductVersion);
         bool upstream = live?.Mode == LoaderMode.Upstream;
-        bool preserve = live?.Mode == LoaderMode.Standalone;
         string launcher = live?.PlayerPath ?? StockLauncher(root, manifest.RootElement, unity, revision, bundle);
         using var player = File.OpenRead(launcher);
         string launcherHash = ModdingPackage.VerifyPlayer(player);
@@ -70,11 +69,11 @@ internal static class ForkPatchEngine
             ? ["--patch-only"] : ["--clean-launcher", launcher];
         await ToolRunner.RunAsync(executable,
             ["patch", "--game-dir", stage, "--patch-info", manifestPath, .. playerArgs,
-             "--metadata-mode", upstream ? "write" : "preserve", "--bundle-version-mode", preserve ? "preserve" : "correct", "--result", reportPath], stage, runtime.DotnetRoot,
+             "--metadata-mode", upstream ? "write" : "preserve", "--bundle-version-mode", "correct", "--result", reportPath], stage, runtime.DotnetRoot,
             Console.WriteLine, TimeSpan.FromMinutes(10), CancellationToken.None);
         using var report = JsonDocument.Parse(File.ReadAllBytes(reportPath));
         var result = ValidateResult(report.RootElement, manifest.RootElement, stage, unity, launcherHash, originals,
-            preserve, upstream ? live!.OriginalMetadata : null);
+            requireCleanPlayer: live == null || upstream, originalMetadata: upstream ? live!.OriginalMetadata : null);
         if (live != null)
         {
             string assembly = FileOps.SafePath(stage, "GameAssembly.dll");
@@ -119,7 +118,7 @@ internal static class ForkPatchEngine
     }
 
     internal static Prepared ValidateResult(JsonElement report, JsonElement manifest, string stage, string unity,
-        string launcherHash, IReadOnlyDictionary<string, string> originals, bool preserveBundle = false, string? originalMetadata = null)
+        string launcherHash, IReadOnlyDictionary<string, string> originals, bool requireCleanPlayer = true, string? originalMetadata = null)
     {
         if (report.GetProperty("schemaVersion").GetInt32() != 1 || !report.GetProperty("success").GetBoolean() ||
             report.GetProperty("exitCode").GetInt32() != 0 || report.GetProperty("command").GetString() != "patch" ||
@@ -130,18 +129,15 @@ internal static class ForkPatchEngine
             throw new InvalidDataException("ModPatch returned an incomplete, incompatible, or unsuccessful result.");
         if (!Version.TryParse(report.GetProperty("gameVersion").GetString(), out var version) || version.Build < 0 || version.Revision >= 0)
             throw new InvalidDataException("ModPatch did not identify a numeric game version.");
-        if (preserveBundle && (ReadString(report, "bundleVersionMode") != "preserve" ||
-            report.TryGetProperty("bundleVersion", out var correction) && correction.ValueKind != JsonValueKind.Null))
-            throw new InvalidDataException("ModPatch did not preserve the bundle version.");
         if (report.TryGetProperty("typeTreeEmbedding", out var embedding) && embedding.ValueKind != JsonValueKind.Null)
             throw new InvalidDataException("ModPatch reported a Unity type-tree rewrite.");
-        var bundleVersion = preserveBundle ? null : ReadBundleCorrection(report, stage, version, originals);
+        var bundleVersion = ReadBundleCorrection(report, stage, version, originals);
         var targets = manifest.GetProperty("versionRanges").EnumerateArray().ToArray();
         int index = report.GetProperty("profileIndex").GetInt32();
         if (index < 0 || index >= targets.Length) throw new InvalidDataException("ModPatch returned an invalid profile index.");
         var target = targets[index];
         if (!ModPatchBundle.IsIl2CppProfile(target) ||
-            !preserveBundle && ModPatchBundle.LauncherPath(target.GetProperty("cleanLauncherPath").GetString()!).Split('/')[1] != unity ||
+            requireCleanPlayer && ModPatchBundle.LauncherPath(target.GetProperty("cleanLauncherPath").GetString()!).Split('/')[1] != unity ||
             target.GetProperty("metadataVersion").GetInt32() != report.GetProperty("metadataVersion").GetInt32())
             throw new InvalidDataException("ModPatch selected a profile for another Unity or metadata version.");
         var definitions = target.GetProperty("methods").GetProperty("patchMethods").EnumerateArray().ToArray();
@@ -189,8 +185,7 @@ internal static class ForkPatchEngine
         {
             string absolute = Path.GetFullPath(file.GetProperty("path").GetString()!);
             string relative = Path.GetRelativePath(stage, absolute).Replace('\\', '/');
-            if ((relative is not "SCPSL.exe" and not "GameAssembly.dll" &&
-                (preserveBundle || relative != GameFileContract.BundleVersionPath) &&
+            if ((relative is not "SCPSL.exe" and not "GameAssembly.dll" and not GameFileContract.BundleVersionPath &&
                 (originalMetadata == null || relative != SessionTransaction.RuntimeMetadataPath)) || !changed.Add(relative) ||
                 !FileOps.SafePath(stage, relative).Equals(absolute, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(file.GetProperty("beforeSha256").GetString(), originals[relative], StringComparison.OrdinalIgnoreCase) ||
@@ -204,15 +199,14 @@ internal static class ForkPatchEngine
             originals[SessionTransaction.RuntimeMetadataPath], target.GetProperty("metadataVersion").GetInt32());
         if (changed.Contains("SCPSL.exe") != replacePlayer || !changed.Contains("GameAssembly.dll") ||
             changed.Contains(SessionTransaction.RuntimeMetadataPath) != metadataChanged ||
-            changed.Contains(GameFileContract.BundleVersionPath) != (bundleVersion?.Status == "applied") ||
+            changed.Contains(GameFileContract.BundleVersionPath) != (bundleVersion.Status == "applied") ||
             !FileOps.Hash(Path.Combine(stage, "SCPSL.exe")).Equals(launcherHash, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("ModPatch did not produce all expected game outputs.");
         foreach (var original in originals.Where(file => !changed.Contains(file.Key)))
             if (!FileOps.Hash(FileOps.SafePath(stage, original.Key)).Equals(original.Value, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"ModPatch changed an input that must remain original: {original.Key}.");
-        if (bundleVersion != null)
-            patches.Add(new PatchAttempt(GameFileContract.BundleVersionPatchName, bundleVersion.Status,
-                $"{bundleVersion.Before} -> {bundleVersion.After} in {GameFileContract.BundleVersionPath} (ModPatch)"));
+        patches.Add(new PatchAttempt(GameFileContract.BundleVersionPatchName, bundleVersion.Status,
+            $"{bundleVersion.Before} -> {bundleVersion.After} in {GameFileContract.BundleVersionPath} (ModPatch)"));
         return new Prepared(version, unity, report.GetProperty("metadataVersion").GetInt32(),
             report.GetProperty("metadataNormalizedForParser").GetBoolean(), bundleVersion, patches, verified);
     }

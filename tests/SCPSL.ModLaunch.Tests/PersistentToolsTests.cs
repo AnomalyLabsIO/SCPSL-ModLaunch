@@ -338,18 +338,27 @@ public sealed class PersistentToolsTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task OfflineMigrationReplacesAnUnusableEngineAndRetainsItInHistory(bool hasCapability)
+    [InlineData("no-record")]
+    [InlineData("no-correction")]
+    [InlineData("changed-executable")]
+    public async Task OfflineMigrationReplacesAnUnusableEngineAndRetainsItInHistory(string problem)
     {
         using var game = new TestGame();
         string localDefinition = Definition("local definition");
-        InstallTools(game, EnginePackage(Old, "installed engine", localDefinition, stampCapability: hasCapability));
+        InstallTools(game, EnginePackage(Old, "installed engine", localDefinition, stampCapability: problem != "no-record"));
+        if (problem == "no-correction")
+        {
+            string path = Path.Combine(game.Root, ".modlaunch/tools/ModPatch/bundle.json");
+            var bundle = FileOps.ReadJson<ModPatchBundle>(path);
+            bundle.Capabilities.Remove(ModPatchBundle.BundleVersionCapability);
+            FileOps.WriteJson(path, bundle);
+        }
         string activeEngine = Path.Combine(game.Root, ".modlaunch/tools/ModPatch", ModPatchBundle.Executable);
-        string priorEngine = hasCapability ? "local executable override" : "installed engine";
+        string priorEngine = problem == "changed-executable" ? "local executable override" : "installed engine";
         File.WriteAllText(activeEngine, priorEngine);
         using var transport = new Transport(_ => throw new InvalidOperationException("Unexpected network request."));
         var resolver = Resolver(game, transport, EnginePackage(New, "bundled capable engine", Definition("bundled definition")));
+        Assert.Null(resolver.InspectPatchTools(null));
 
         var selected = await resolver.ResolvePatchAsync(false, _ => throw new InvalidOperationException(), default);
 

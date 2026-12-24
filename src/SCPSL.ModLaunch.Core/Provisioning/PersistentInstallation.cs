@@ -42,7 +42,9 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, s
         {
             log($"Completing the interrupted {pending.Mode} installation.");
             var resumed = await InstallAsync(pending.Mode, pending, policy == UpdatePolicy.Offline ? policy : UpdatePolicy.Repair);
-            if (pending.Mode == mode) return resumed;
+            if (pending.Mode == mode && policy != UpdatePolicy.Update) return resumed;
+            // Resolve newer releases only after the pinned installation verifies and its journal is cleared.
+            if (policy == UpdatePolicy.Update) log("Recovery complete. Checking for requested updates.");
         }
         return await InstallAsync(mode, null, policy);
 
@@ -86,7 +88,8 @@ public sealed class PersistentInstallation(string root, PersistentTools tools, s
         var clean = upstream ? ModPatchBundle.Read(patch!.Directory, verifyPackage: false).CleanPlayer(patch.Directory, unity!) : null;
         string playerHash = clean?.Sha256 ?? package!.PlayerSha256;
         var selected = patch?.WithPlayer(playerHash, mode);
-        if (pending?.PatchFingerprint != null && !FileOps.HashEquals(selected?.Fingerprint, pending.PatchFingerprint))
+        if (pending?.PatchFingerprint is { } pinned && !FileOps.HashEquals(selected?.Fingerprint, pinned) &&
+            (upstream || patch == null || !patch.MatchesPreviousStandalone(playerHash, pinned)))
             throw new IOException("The patch tools or player changed during an interrupted installation. Restore before switching.");
         var runtime = resolveHost();
         string work = FileOps.SafePath(cache, $"temporary/runtime-{Guid.NewGuid():N}");

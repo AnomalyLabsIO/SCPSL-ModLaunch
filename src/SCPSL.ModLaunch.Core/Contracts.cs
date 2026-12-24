@@ -41,11 +41,14 @@ public static class GameFileContract
 /// <summary>Verified ModPatch output identity; ModLaunch does not parse or edit Unity settings.</summary>
 public sealed record BundleVersionCorrection(string Before, string After, string Status, string Sha256)
 {
-
+    // Match ModPatch's three decimal byte fields and minimum supported major.
+    private static bool Supported(string? value) =>
+        Version.TryParse(value, out var v) && v.Major is >= 10 and <= 255 && v.Minor <= 255 &&
+        v.Build is >= 0 and <= 255 && v.Revision < 0 &&
+        value.Split('.').All(part => part.Length is >= 1 and <= 3 && part.All(c => c is >= '0' and <= '9'));
 
     public bool Matches(string gameVersion, string sha256) =>
-        Version.TryParse(Before, out var before) && before.Major >= 10 && before.Build >= 0 && before.Revision < 0 &&
-        Version.TryParse(gameVersion, out var after) && after.Major >= 10 && after.Build >= 0 && after.Revision < 0 &&
+        Supported(Before) && Supported(gameVersion) &&
         After == gameVersion && Status == (Before == After ? "already-correct" : "applied") &&
         Sha256 is { Length: 64 } && Sha256.All(Uri.IsHexDigit) &&
         string.Equals(Sha256, sha256, StringComparison.OrdinalIgnoreCase);

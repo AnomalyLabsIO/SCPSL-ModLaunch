@@ -1,6 +1,8 @@
 # MelonLoader provenance
 
-The files here are historical fixtures for the retired loader. Current packages use the [SCPSL.Modding distribution](../SCPSL.Modding/PROVENANCE.md).
+ModLaunch compiles `MelonGameVersionRange.cs` from the [Standalone loader](https://github.com/AnomalyLabsIO/MelonLoader). The source was the local `MelonLoader/Attributes/MelonGameVersionRange.cs` on top of `16671064`, including unpublished changes (SHA-256 `4D58BA8AF84D19F846AAD36E1991792E9CD0E22B3B0917E41B53567EEED1E99C`). The launcher uses a nullable-aware record in its own namespace and compares the three numeric components with `System.Version`. This keeps the launcher independent of the loader assembly. When updating the parser, compare both the normalized display and the match result with the loader's `MelonGameVersionAttribute` and `tests/GameVersion/RangeTests.cs`. See the [license](../../third-party-licenses/LICENSE-MelonLoader.md) and [notice](../../third-party-licenses/NOTICE-MelonLoader.txt).
+
+The ZIPs here are historical fixtures for the retired loader. Current packages use the [SCPSL.Modding distribution](../SCPSL.Modding/PROVENANCE.md).
 
 `MelonLoader-0.7.4.2677.x64.zip` is the historical `MelonLoader.Windows.x64.CI.Release-2677.zip` from the public alpha build. Its managed informational version identifies commit `0edd97318294298d4540a559634129cc1af2e810`. Bootstrap extracts its pinned compile references independently from its own copy of this archive. [Source revision](https://github.com/LavaGang/MelonLoader/commit/0edd97318294298d4540a559634129cc1af2e810) · [Bootstrap source](https://github.com/AnomalyLabsIO/SCPSL-Bootstrap)
 

@@ -27,6 +27,7 @@ public sealed class ModPatchBundle
 
     internal bool SupportsPatchRecord => Capabilities.Contains(PatchRecordCapability, StringComparer.Ordinal) &&
         !Capabilities.Contains(TypeTreeEmbeddingCapability, StringComparer.Ordinal);
+    internal bool SupportsLivePatch => SupportsPatchRecord && Capabilities.Contains(BundleVersionCapability, StringComparer.Ordinal);
 
     internal string ExecutableSha256 => Files.Single(file => file.RelativePath.Equals(Executable, StringComparison.OrdinalIgnoreCase)).Sha256;
 
@@ -98,8 +99,6 @@ public sealed class ModPatchBundle
 
     internal PreparedFile CleanPlayer(string directory, string unity)
     {
-        if (!Capabilities.Contains(BundleVersionCapability))
-            throw new InvalidDataException("The upstream loader requires ModPatch bundle version correction.");
         using var manifest = JsonDocument.Parse(File.ReadAllText(FileOps.SafePath(directory, Manifest)),
             new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
         string path = SelectLauncher(manifest.RootElement, unity);

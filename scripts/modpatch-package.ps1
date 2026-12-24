@@ -35,8 +35,10 @@ function Get-ModPatchPackage {
             $identity.singleFile -isnot [bool] -or -not $identity.singleFile -or
             $identity.selfContained -isnot [bool] -or $identity.selfContained -or
             $identity.entryPoint -cne 'SCPSL ModPatch.exe' -or 'CLI' -cnotin $identity.modes -or
-            'gameassembly-patch-record-v1' -cnotin $identity.capabilities) {
-            throw 'Expected the Windows x64 .NET 6 ModPatch bundle with PE patch-record support.'
+            'gameassembly-patch-record-v1' -cnotin $identity.capabilities -or
+            'bundle-version-correction' -cnotin $identity.capabilities -or
+            'unity-type-tree-embedding' -cin $identity.capabilities) {
+            throw 'Expected the Windows x64 .NET 6 ModPatch bundle with PE patch records and bundle version correction without type-tree embedding.'
         }
         $sourceName = 'SCPSL.ModPatch.sources.' + $identity.sourceSha256.Substring(0, 12).ToLowerInvariant() + '.zip'
         if ($identity.sourceArchive -cne $sourceName) { throw 'ModPatch source archive name does not match its identity.' }

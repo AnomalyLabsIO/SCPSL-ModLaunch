@@ -10,6 +10,37 @@ namespace SCPSL.ModLaunch.Tests;
 
 public sealed class LauncherUpdaterTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UpdateProbeAndInstallerSupportBothLauncherLocations(bool installed)
+    {
+        using var fixture = new Fixture(installed);
+        string other = Path.Combine(fixture.Game.Root, installed ? "" : ".modlaunch", LauncherInstallation.ExecutableName);
+        FileOps.WriteBytes(other, [42]);
+        string root = LauncherInstallation.ResolveGameDirectory(fixture.Executable);
+        Assert.True(LauncherUpdater.SupportsLocation(root, fixture.Executable));
+        using var updater = fixture.Updater();
+        await updater.CheckAsync();
+        Assert.True(updater.TryApplyPending());
+        Assert.Equal(Path.GetFullPath(fixture.Executable), updater.AppliedExecutablePath);
+        Assert.Equal(fixture.Payload, File.ReadAllBytes(fixture.Executable));
+        Assert.Equal(new byte[] { 42 }, File.ReadAllBytes(other));
+    }
+
+    [Theory]
+    [InlineData("renamed.exe")]
+    [InlineData("Mods/SCPSL-ModLaunch.exe")]
+    [InlineData(".modlaunch/tools/SCPSL-ModLaunch.exe")]
+    public void UnsupportedLauncherLocationsAreExcludedFromProbeAndInstallation(string relative)
+    {
+        using var fixture = new Fixture();
+        string path = Path.Combine(fixture.Game.Root, relative);
+        Assert.False(LauncherUpdater.SupportsLocation(fixture.Game.Root, path));
+        Assert.Throws<InvalidDataException>(() => fixture.Updater(executable: path));
+        Assert.Empty(fixture.Requests);
+    }
+
     [Fact]
     public async Task LegacyPendingDownloadIsRenamedAndAppliedWithoutDownloadingAgain()
     {

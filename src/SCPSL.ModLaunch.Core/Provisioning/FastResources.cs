@@ -15,6 +15,9 @@ public sealed class FastResources(string root, Action<string> log)
         this.resolveHost = resolveHost;
     }
 
+    // Restore disables automatic refresh before writing assets. Only a successful
+    // restore removes the receipt, so a disabled receipt can still need attention.
+    public static bool HasReceipt(string root) => File.Exists(FileOps.SafePath(root, Receipt));
     public static bool IsEnabled(string root) => ReadReceiptEnabled(root) == true;
 
     public static bool? GetLaunchChange(string root, bool preference, bool? requested = null)
@@ -57,7 +60,7 @@ public sealed class FastResources(string root, Action<string> log)
         if (enable == true) await RunAsync("apply", ct);
         try
         {
-            if (!File.Exists(FileOps.SafePath(root, Receipt))) return false;
+            if (!HasReceipt(root)) return false;
             string output = await RunAsync("refresh", ct);
             using var response = JsonDocument.Parse(output);
             var result = response.RootElement;

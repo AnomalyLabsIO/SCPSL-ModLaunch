@@ -25,7 +25,17 @@ public sealed record LauncherInstallationOverview(string GameDirectory, string P
     string? MelonLoaderVersion, string? ModPatchVersion, bool HasBackup, bool HasLegacySession, IReadOnlyList<string> Details)
 {
     public bool IsPatched => PatchState == "Patched";
-    public bool CanUnpatch => IsPatched || PatchState is "Runtime fallback" or "Version edited" or "Reverted edit";
+    public bool CanUnpatch => IsPatched || PatchState is "Runtime fallback" or "Version edited" or "Reverted edit" ||
+        HasBackup && PatchState is "Audio restore pending" or "Recovery required";
+
+    internal bool LegacyStandaloneVersions { get; init; }
+
+    public MelonVersionCheck? VersionCheckFor(LoaderMode? mode) => mode switch
+    {
+        LoaderMode.Standalone when !LegacyStandaloneVersions => MelonVersionCheck.SemVer,
+        LoaderMode.Standalone or LoaderMode.Upstream => MelonVersionCheck.Exact,
+        _ => null
+    };
 }
 
 /// <summary>Reads existing preparation/session evidence without preparing, patching, or reorganizing files.</summary>
@@ -57,7 +67,12 @@ public static class LauncherInspection
             else
             {
                 (hasBackup, patchState, gameVersion) = backup.InspectPatch();
-                if (patchState == "Patched" && gameVersion == null)
+                if (patchState == "Original files" && FastResources.HasReceipt(root))
+                {
+                    patchState = "Audio restore pending";
+                    details.Add("Resolve any FastResources conflicts, then click Unpatch to finish restoring audio.");
+                }
+                else if (patchState == "Patched" && gameVersion == null)
                     details.Add("The game version will be recorded the next time ModPatch runs.");
             }
         }
@@ -68,9 +83,10 @@ public static class LauncherInspection
             catch (Exception backupError) when (IsInspectionFailure(backupError)) { }
         }
 
-        return new(root, patchState, gameVersion,
-            ReadVersion("MelonLoader", ReadMelonVersion), ReadVersion("ModPatch", ReadModPatchVersion),
-            hasBackup, hasLegacySession, details.AsReadOnly());
+        bool legacyVersions = false;
+        var loaderVersion = ReadVersion("MelonLoader", path => ReadMelonVersion(path, out legacyVersions));
+        return new(root, patchState, gameVersion, loaderVersion, ReadVersion("ModPatch", ReadModPatchVersion),
+            hasBackup, hasLegacySession, details.AsReadOnly()) { LegacyStandaloneVersions = legacyVersions };
 
         string? ReadVersion(string tool, Func<string, string?> read)
         {
@@ -92,7 +108,7 @@ public static class LauncherInspection
         try
         {
             FileOps.RejectLink(root);
-            melonVersion = ReadMelonVersion(root);
+            melonVersion = ReadMelonVersion(root, out _);
             string cache = FileOps.SafePath(root, ".modlaunch");
             string journalPath = FileOps.SafePath(cache, "session.json");
             hasSession = File.Exists(journalPath);
@@ -172,8 +188,9 @@ public static class LauncherInspection
                 hasSession, active, session?.SkipMelonLoader ?? false, details.ToArray());
     }
 
-    private static string? ReadMelonVersion(string root)
+    private static string? ReadMelonVersion(string root, out bool legacyVersions)
     {
+        legacyVersions = false;
         string path = FileOps.SafePath(root, "MelonLoader/net6/MelonLoader.dll");
         if (!File.Exists(path)) return null;
         // FileVersionInfo invokes native version.dll. An active MelonLoader proxy can
@@ -187,8 +204,20 @@ public static class LauncherInspection
             if (!metadata.IsAssembly) return "Unknown";
             Version version = metadata.GetAssemblyDefinition().Version;
             string number = version.Revision == 0 ? version.ToString(3) : version.ToString();
-            return ModAssemblyMetadata.ReadAssemblyMetadata(metadata, "MelonLoader.Distribution") == "SL"
-                ? number + "-SL" : number;
+            if (ModAssemblyMetadata.ReadAssemblyMetadata(metadata, "MelonLoader.Distribution") != "SL") return number;
+
+            // Standalone introduced range matching without changing the assembly version.
+            // An installed upstream DLL says nothing about a future switch to Standalone.
+            foreach (var handle in metadata.TypeDefinitions)
+            {
+                var type = metadata.GetTypeDefinition(handle);
+                if (!metadata.StringComparer.Equals(type.Name, "MelonGameVersionAttribute") ||
+                    !metadata.StringComparer.Equals(type.Namespace, "MelonLoader")) continue;
+                legacyVersions = !type.GetMethods().Any(method =>
+                    metadata.StringComparer.Equals(metadata.GetMethodDefinition(method).Name, "IsCompatible"));
+                break;
+            }
+            return number + "-SL";
         }
         catch (BadImageFormatException) { return "Unknown"; }
     }

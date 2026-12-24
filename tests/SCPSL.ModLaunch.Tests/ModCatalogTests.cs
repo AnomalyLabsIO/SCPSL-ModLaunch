@@ -81,6 +81,90 @@ public sealed class ModCatalogTests
         Assert.Equal(expected, metadata.SupportsGameVersion(current));
     }
 
+    [Theory]
+    [InlineData("", "", null, true)]
+    [InlineData(">=14.2.7", ">=14.2.7", null, false)]
+    [InlineData("^14.2.7", ">=14.2.7 <15.0.0", "14.10.0", true)]
+    [InlineData("^14.2.7", ">=14.2.7 <15.0.0", "15.0.0", false)]
+    [InlineData("~14.2.7", ">=14.2.7 <14.3.0", "14.3.0", false)]
+    [InlineData("^0.2.3", ">=0.2.3 <0.3.0", "0.2.9", true)]
+    [InlineData("^0.0.3", ">=0.0.3 <0.0.4", "0.0.4", false)]
+    [InlineData("14.2.x", ">=14.2.0 <14.3.0", "14.2.9", true)]
+    [InlineData("14.*", ">=14.0.0 <15.0.0", "14.0", true)]
+    [InlineData("*", ">=0.0.0", "15.0.0-publicbeta.2", false)]
+    [InlineData("[14.2.7,15.0)", ">=14.2.7 <15.0.0", "14.2.7", true)]
+    [InlineData("(14.2.7, 15]", ">14.2.7 <=15.0.0", "14.2.7", false)]
+    [InlineData("(,15.0)", "<15.0.0", "15.0.0", false)]
+    [InlineData("[15.0]", "15.0.0", "15.0.0+build.3", true)]
+    [InlineData("<=15 >14", ">14.0.0 <=15.0.0", "15.0.0", true)]
+    [InlineData("=15+abc", "15.0.0", "15.0.0+xyz", true)]
+    [InlineData("15.0.0-publicbeta.2", "15.0.0-publicbeta.2", "15.0.0-PublicBeta.2", false)]
+    [InlineData("15.0.0-publicbeta.2", "15.0.0-publicbeta.2", "15.0.0-publicbeta.2", true)]
+    [InlineData("^2147483647.0.0", "^2147483647.0.0", "2147483647.0.0", false)]
+    [InlineData("[bad", "[bad", "[bad", true)]
+    [InlineData("[14,broken)", "[14,broken)", "14.2.9", false)]
+    [InlineData(">=15 <14", ">=15 <14", "14.2.9", false)]
+    public void StandaloneCalculatesMelonLoaderRanges(string definition, string display, string? current, bool matches)
+    {
+        var range = new MelonGameVersionRange(definition);
+        Assert.Equal(display, range.Display);
+        Assert.Equal(matches, range.Matches(current));
+    }
+
+    [Fact]
+    public void DisabledModRetainsMelonAlternativesAndUsesTheSelectedLoadersComparison()
+    {
+        using var game = new TestGame();
+        game.Write("Mods/user.dll.DISABLED", CreateModAssembly(false, null, false,
+            melonVersions: ["[14.2.7,15.0)", "~15.1", "~15.1"]));
+        File.Delete(Path.Combine(game.Root, "Mods/user.dll"));
+        var entry = Assert.Single(ModCatalog.Read(game.Root));
+        Assert.False(entry.Enabled);
+        var mod = entry.Metadata;
+        Assert.Equal(">=14.2.7 <15.0.0 or >=15.1.0 <15.2.0", mod.SupportedGameVersion);
+        Assert.True(mod.SupportsGameVersion("14.3.0"));
+        Assert.False(mod.SupportsGameVersion("15.0.0"));
+        Assert.True(mod.SupportsGameVersion("15.1.3"));
+        Assert.Null(mod.SupportsGameVersion(null));
+        Assert.Null(mod.GameVersionSupport("15.1.3", null).Compatible);
+        var upstream = mod.GameVersionSupport("15.1.3", MelonVersionCheck.Exact);
+        Assert.Equal("[14.2.7,15.0) or ~15.1", upstream.Display);
+        Assert.False(upstream.Compatible);
+        Assert.Equal(entry, Assert.Single(ModCatalog.Read(game.Root)));
+    }
+
+    [Theory]
+    [InlineData("15.0.0", "15.0.0", true, true, true, true)]
+    [InlineData("^15.0.0", "15.1.4", true, true, true, false)]
+    [InlineData("^15.0.0", "15.2.0", true, false, false, false)]
+    [InlineData("14.2.7", "15.1.4", false, true, false, false)]
+    [InlineData("14.2.7", null, null, null, null, null)]
+    public void ADeclarationFromOneSourceCannotMaskAMismatchFromTheOther(string melon, string? version,
+        bool? melonMatch, bool? anomalyMatch, bool? standalone, bool? upstream)
+    {
+        using var stream = new MemoryStream(CreateModAssembly(false, null, true, melonVersions: [melon]));
+        var mod = ModAssemblyMetadata.Read(stream);
+        var check = mod.GameVersionSupport(version, MelonVersionCheck.SemVer);
+        Assert.Equal(melonMatch, check.MelonMatch);
+        Assert.Equal(anomalyMatch, check.AnomalyMatch);
+        Assert.Equal(standalone, check.Compatible);
+        Assert.Equal(upstream, mod.GameVersionSupport(version, MelonVersionCheck.Exact).Compatible);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public void EmptyMelonDeclarationOverridesOnlyTheMelonRestrictions(string? universal)
+    {
+        using var stream = new MemoryStream(CreateModAssembly(false, null, true, melonVersions: ["14.2.7", universal]));
+        var mod = ModAssemblyMetadata.Read(stream);
+        foreach (var check in Enum.GetValues<MelonVersionCheck>())
+        {
+            Assert.True(mod.GameVersionSupport("15.1.5", check).Compatible);
+            Assert.False(mod.GameVersionSupport("15.2.0", check).Compatible);
+        }
+    }
+
     [Fact]
     public void DisabledFilenameRetainsDllExtensionAndRoundTripsTheOriginalBytes()
     {
@@ -162,7 +246,8 @@ public sealed class ModCatalogTests
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(outside));
     }
 
-    private static byte[] CreateModAssembly(bool numeric, string? identifier, bool includeAnomaly, string? extraDeclaration = null)
+    private static byte[] CreateModAssembly(bool numeric, string? identifier, bool includeAnomaly, string? extraDeclaration = null,
+        string?[]? melonVersions = null)
     {
         var metadata = new MetadataBuilder();
         metadata.AddModule(0, metadata.GetOrAddString("Fixture.dll"), metadata.GetOrAddGuid(Guid.NewGuid()), default, default);
@@ -182,6 +267,12 @@ public sealed class ModCatalogTests
         else
             AddAttribute(melonInfo, typeof(ModCatalogTests), modName, 1, 2, 3, identifier, "Author", null);
 
+        if (melonVersions != null)
+        {
+            var versionAttribute = metadata.AddTypeReference(melon, metadata.GetOrAddString("MelonLoader"),
+                metadata.GetOrAddString("MelonGameVersionAttribute"));
+            foreach (string? version in melonVersions) AddAttribute(versionAttribute, version);
+        }
         if (includeAnomaly)
         {
             var anomaly = AddReference("Anomaly.Client.Api");

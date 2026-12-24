@@ -13,6 +13,7 @@ public sealed class PersistentGameTests
     private static readonly PatchTools StampedTools = new("tools", "revision", Tools, "3.0.0+fixture", new string('b', 64));
     private const string Assembly = "GameAssembly.dll";
     private const string Metadata = SessionTransaction.RuntimeMetadataPath;
+    private const string Bundle = GameFileContract.BundleVersionPath;
     private const string Boot = GameFileContract.BootConfigPath;
 
     [Fact]
@@ -145,27 +146,31 @@ public sealed class PersistentGameTests
         game.Write(loader, [77]);
         interrupt = true;
         await Assert.ThrowsAsync<IOException>(() => Prepare());
-        interrupt = false;
         var pending = RuntimeRelease.ReadPending(PathOf(PersistentInstallation.PendingRuntimePath));
         Assert.Equal(PersistentTools.Hash(feed.Payload!), pending.Modding!.ArchiveSha256);
         Assert.Equal(PersistentTools.Hash(feed.LoaderPayload!), pending.MelonLoader.ArchiveSha256);
         feed.Publish("other player", "future loader");
         feed.Requests.Clear();
-        await Prepare(updates: true);
-        Assert.DoesNotContain(feed.Requests, path => path.Contains("SCPSL.Modding/") || path.Contains("/MelonLoader/"));
-        Assert.False(File.Exists(PathOf(PersistentInstallation.PendingRuntimePath)));
-        Assert.Equal("loader hotfix", File.ReadAllText(PathOf(loader)));
+        // An explicit update cannot advance either release while recovery is still failing.
+        await Assert.ThrowsAsync<IOException>(() => Prepare(updates: true));
+        Assert.Empty(feed.Requests);
+        Assert.Equal(pending, RuntimeRelease.ReadPending(PathOf(PersistentInstallation.PendingRuntimePath)));
         Assert.Equal("tool update", File.ReadAllText(PathOf(FastResources.Executable)));
         Assert.Equal(1, patches);
 
+        interrupt = false;
         await Prepare(updates: true);
+        Assert.False(File.Exists(PathOf(PersistentInstallation.PendingRuntimePath)));
+        Assert.Contains(ModdingSource.Snapshot.Api, feed.Requests);
+        Assert.Contains(ModdingSource.Loader.Api, feed.Requests);
         Assert.Equal(ModdingFeed.Player("other player"), File.ReadAllBytes(PathOf("SCPSL.exe")));
         Assert.Equal("future loader", File.ReadAllText(PathOf(loader)));
         Assert.Equal(2, patches);
         await Prepare();
         Assert.Equal(2, patches);
         Assert.Equal(game.Originals[Metadata], File.ReadAllBytes(PathOf(Metadata)));
-        Assert.Equal(game.Originals[GameFileContract.BundleVersionPath], File.ReadAllBytes(PathOf(GameFileContract.BundleVersionPath)));
+        Assert.Equal(TestGame.BundleBytes("15.0.0"), File.ReadAllBytes(PathOf(Bundle)));
+        Assert.Equal(game.Originals[Bundle], File.ReadAllBytes(PathOf(".modlaunch/backup/" + Bundle)));
         game.Write(winHttp, [62]);
         backup.VerifyLaunch(_ => { });
         Assert.False(File.Exists(PathOf(winHttp)));
@@ -182,21 +187,102 @@ public sealed class PersistentGameTests
     [Theory]
     [InlineData("SCPSL.exe")]
     [InlineData(Metadata)]
-    [InlineData(GameFileContract.BundleVersionPath)]
-    public async Task PreservedInputsAndPlayerAreRequiredEvenIfAnOuterReceiptMatchesTheChangedFiles(string wrong)
+    [InlineData(Bundle)]
+    [InlineData("missing-correction")]
+    [InlineData("wrong-version")]
+    [InlineData("false-already-correct")]
+    public async Task StandaloneRejectsWrongPlayerMetadataOrCorrectionEvenWhenReceiptFileHashesMatch(string wrong)
     {
-        using var game = NewRecordGame();
+        using var game = NewRecordGame(correctBundle: wrong == "missing-correction");
         var backup = new GameFileBackup(game.Root);
         byte[] player = [33, 45];
         var selected = StampedTools.WithPlayer(PersistentTools.Hash(player));
-        await Assert.ThrowsAsync<InvalidDataException>(() => backup.PatchAsync(true, selected, (receipt, _) =>
+        await Assert.ThrowsAsync<InvalidDataException>(() => backup.PatchAsync(true, selected, async (receipt, _) =>
         {
-            game.Write(wrong, [67]);
-            return ApplyPatch(game, receipt, selected: selected, player: wrong == "SCPSL.exe" ? [67] : player);
+            await ApplyPatch(game, receipt, selected: selected, player: player);
+            var result = FileOps.ReadJson<PatchResult>(receipt);
+            var correction = result.BundleVersion!;
+            switch (wrong)
+            {
+                case "missing-correction":
+                    result.BundleVersion = null;
+                    result.Patches.RemoveAll(patch => patch.Method == GameFileContract.BundleVersionPatchName);
+                    break;
+                case "wrong-version": result.BundleVersion = correction with { After = "15.0.1" }; break;
+                case "false-already-correct":
+                    result.BundleVersion = correction with { Before = correction.After, Status = "already-correct" };
+                    result.Patches[^1] = result.Patches[^1] with { Status = "already-correct" };
+                    break;
+                default:
+                    game.Write(wrong, [67]);
+                    int index = result.Files.FindIndex(file => file.RelativePath == wrong);
+                    result.Files[index] = new PreparedFile(wrong, FileOps.Hash(Path.Combine(game.Root, wrong)));
+                    break;
+            }
+            FileOps.WriteJson(receipt, result);
         }));
         Assert.Throws<InvalidDataException>(() => backup.RecoverInstallation());
         Assert.True(backup.Restore(_ => true));
-        Assert.Equal(game.Originals[wrong], File.ReadAllBytes(Path.Combine(game.Root, wrong)));
+        foreach (string path in GameFileBackup.PatchPaths)
+            Assert.Equal(game.Originals[path], File.ReadAllBytes(Path.Combine(game.Root, path)));
+    }
+
+    [Fact]
+    public async Task OldStandaloneReceiptCanFinishButCannotBeReusedWhenToolsAreMissing()
+    {
+        using var game = NewRecordGame();
+        var backup = new GameFileBackup(game.Root);
+        string PathOf(string file) => Path.Combine(game.Root, file);
+        var player = ModdingFeed.Player("player");
+        var selected = StampedTools.WithPlayer(PersistentTools.Hash(player));
+        string statePath = PathOf(".modlaunch/backup-state.json");
+        // Simulate the old worker finishing just before its parent exits.
+        await Assert.ThrowsAsync<IOException>(() => backup.PatchAsync(true, selected, async (receipt, _) =>
+        {
+            await ApplyPatch(game, receipt, selected: selected, player: player);
+            game.Write(Bundle, game.Originals[Bundle]);
+            var result = FileOps.ReadJson<PatchResult>(receipt);
+            result.BundleVersion = null;
+            result.Patches.RemoveAll(p => p.Method == GameFileContract.BundleVersionPatchName);
+            result.Files = result.Files.Select(file => file.RelativePath == Bundle
+                ? file with { Sha256 = FileOps.Hash(PathOf(Bundle)) } : file).ToList();
+            FileOps.WriteJson(receipt, result);
+            var state = JsonNode.Parse(File.ReadAllText(statePath))!;
+            state["pendingPatch"]!.AsObject().Remove("correctBundleVersion");
+            FileOps.WriteJson(statePath, state);
+            throw new IOException("Interrupted");
+        }));
+
+        backup.RecoverInstallation();
+        Assert.False(backup.HasPlayer(LoaderMode.Standalone));
+        Assert.Throws<IOException>(() => backup.VerifyLaunch(_ => { }));
+        game.Write("staged.exe", player);
+        Assert.NotNull(await backup.PrepareLaunchAsync(null, PathOf("staged.exe"), selected.PlayerSha256!,
+            LoaderMode.Standalone, (_, _) => throw new InvalidOperationException(), _ => { }, default));
+        Assert.Equal(game.Originals[Bundle], File.ReadAllBytes(PathOf(Bundle)));
+        await backup.PatchAsync(false, selected, (receipt, _) => ApplyPatch(game, receipt, selected: selected, player: player));
+        Assert.True(backup.HasPlayer(LoaderMode.Standalone));
+        Assert.Equal(TestGame.BundleBytes("15.0.0"), File.ReadAllBytes(PathOf(Bundle)));
+        Assert.True(backup.Restore(_ => false));
+        Assert.Equal(game.Originals[Bundle], File.ReadAllBytes(PathOf(Bundle)));
+    }
+
+    [Fact]
+    public async Task StandaloneReusesAnAlreadyCorrectBundleAndRestoresOriginals()
+    {
+        using var game = NewRecordGame(correctBundle: true);
+        var backup = new GameFileBackup(game.Root);
+        byte[] player = [33, 45];
+        var selected = StampedTools.WithPlayer(PersistentTools.Hash(player));
+        var first = await backup.PatchAsync(true, selected, (receipt, _) =>
+            ApplyPatch(game, receipt, selected: selected, player: player));
+        var reused = await backup.PatchAsync(false, selected, (_, _) => throw new InvalidOperationException("Unexpected repatch."));
+        Assert.Equal(first.Attempt, reused.Attempt);
+        Assert.Equal(game.Originals[Bundle], File.ReadAllBytes(Path.Combine(game.Root, Bundle)));
+        Assert.Equal(game.Originals[Metadata], File.ReadAllBytes(Path.Combine(game.Root, Metadata)));
+        Assert.True(backup.Restore(_ => false));
+        foreach (string path in GameFileBackup.PatchPaths)
+            Assert.Equal(game.Originals[path], File.ReadAllBytes(Path.Combine(game.Root, path)));
     }
 
     [Fact]
@@ -829,17 +915,19 @@ public sealed class PersistentGameTests
         var fallback = await backup.PrepareLaunchAsync(tools, PathOf("staged.exe"), tools.PlayerSha256!,
             LoaderMode.Standalone, (receipt, _) =>
             {
-                string path = PathOf(Assembly);
-                string before = FileOps.Hash(path);
+                string[] modified = [PathOf(Assembly), PathOf(Bundle)];
+                var before = modified.ToDictionary(path => path, path => FileOps.Hash(path));
                 game.Write(Assembly, [4, 3, 2, 1]);
+                game.Write(Bundle, TestGame.BundleBytes("15.0.0"));
                 FileOps.WriteJson(receipt + ".engine.json", new
                 {
                     schemaVersion = 1, command = "patch", stage = "save", patches = new[] { new { status = "applied" } },
-                    modifiedFiles = new[] { new { path, beforeSha256 = before, afterSha256 = FileOps.Hash(path) } }
+                    modifiedFiles = modified.Select(path => new { path, beforeSha256 = before[path], afterSha256 = FileOps.Hash(path) })
                 });
                 throw new IOException("Worker stopped during save.");
             }, _ => { }, default);
         Assert.NotNull(fallback);
+        Assert.Equal(game.Originals[Bundle], File.ReadAllBytes(PathOf(Bundle)));
         backup.CompleteInstallation(fallback);
         backup.VerifyLaunch(_ => { }, fallback: fallback);
         foreach (var file in updated)
@@ -950,12 +1038,17 @@ public sealed class PersistentGameTests
         Assert.Equal(expected, File.ReadAllBytes(PathOf(exe)));
     }
 
-    internal static TestGame NewRecordGame()
+    internal static TestGame NewRecordGame(bool correctBundle = false)
     {
         var game = new TestGame();
         byte[] assembly = PatchRecordFixture.Create(null);
         game.Write(Assembly, assembly);
         game.Originals[Assembly] = assembly;
+        if (correctBundle)
+        {
+            game.Originals[Bundle] = TestGame.BundleBytes("15.0.0");
+            game.Write(Bundle, game.Originals[Bundle]);
+        }
         return game;
     }
 
@@ -982,11 +1075,15 @@ public sealed class PersistentGameTests
             var metadata = File.ReadAllBytes(Path.Combine(game.Root, Metadata));
             System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(metadata.AsSpan(4), 39);
             game.Write(Metadata, metadata);
-            byte[] bundle = TestGame.BundleBytes("15.0.0");
-            game.Write(GameFileContract.BundleVersionPath, bundle);
-            correction = new("14.1.0", "15.0.0", "applied", PersistentTools.Hash(bundle));
         }
-        FileOps.WriteJson(receipt, new PatchResult
+        if (player != null)
+        {
+            byte[] bundle = TestGame.BundleBytes("15.0.0");
+            bool correct = File.ReadAllBytes(Path.Combine(game.Root, Bundle)).SequenceEqual(bundle);
+            if (!correct) game.Write(Bundle, bundle);
+            correction = new(correct ? "15.0.0" : "14.1.0", "15.0.0", correct ? "already-correct" : "applied", PersistentTools.Hash(bundle));
+        }
+        var result = new PatchResult
         {
             GameVersion = "15.0.0",
             UnityVersion = unityVersion,
@@ -994,7 +1091,9 @@ public sealed class PersistentGameTests
             BundleVersion = correction,
             Patches = [new PatchAttempt("fixture", "applied")],
             Files = GameFileBackup.PatchPaths.Select(path => new PreparedFile(path, FileOps.Hash(Path.Combine(game.Root, path)))).ToList()
-        });
+        };
+        if (correction != null) result.Patches.Add(new PatchAttempt(GameFileContract.BundleVersionPatchName, correction.Status));
+        FileOps.WriteJson(receipt, result);
         return Task.CompletedTask;
     }
 }

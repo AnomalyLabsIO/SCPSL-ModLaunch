@@ -2,6 +2,7 @@
 
 SCPSL-ModLaunch is distributed under GPL-3.0-or-later. See `LICENSE`.
 
+- ModLaunch includes an adapted version of the Apache-2.0 game version range parser from the [MelonLoader fork](https://github.com/AnomalyLabsIO/MelonLoader). The launcher embeds the [license](third-party-licenses/LICENSE-MelonLoader.md) and [notice](third-party-licenses/NOTICE-MelonLoader.txt).
 - **SCPSL-ModPatch** by hopperlopip / LostFire and contributors supplies the MIT-licensed [.NET 6 compatibility package](https://github.com/AnomalyLabsIO/SCPSL-ModPatch), a fork of [SCPSL-ModPatch](https://github.com/hopperlopip/SCPSL-ModPatch). The offline ZIP and online setup store its executable, pattern definition, inventory and licenses under `.modlaunch/tools/ModPatch/`. The launcher compiles the MIT-licensed patch record reader from `vendor/ModPatch/`.
 - **Il2CppDumper** by Perfare and its contributors is used by ModPatch. The ModPatch archive carries its MIT license. [Upstream](https://github.com/Perfare/Il2CppDumper)
 - **[SCPSL.Modding Minimal](https://github.com/AnomalyLabsIO/SCPSL.Modding)** supplies the player and FastResources. The separate [MelonLoader fork](https://github.com/AnomalyLabsIO/MelonLoader) is based on [MelonLoader](https://github.com/LavaGang/MelonLoader) by LavaGang and contributors. The loader license and notice are in `MelonLoader/Documentation/` in its extracted package and installed runtime. See `third-party-licenses/MelonLoader-PROVENANCE.md` in the offline ZIP.

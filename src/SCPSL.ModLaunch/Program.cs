@@ -60,7 +60,7 @@ internal static class Program
         GuiLaunchAction? action;
         using (var directoryLock = new DirectoryLock(root))
         {
-            using var window = new LauncherWindow(root, CanUpdateLauncher(root, executable));
+            using var window = new LauncherWindow(root, LauncherUpdater.SupportsLocation(root, executable));
             Application.Run(window);
             action = window.SelectedAction;
         }
@@ -71,9 +71,6 @@ internal static class Program
         using var process = Process.Start(start) ?? throw new IOException("Could not start the selected launcher action.");
         return 0;
     }
-
-    private static bool CanUpdateLauncher(string root, string executable) =>
-        string.Equals(executable, FileOps.SafePath(root, LauncherInstallation.ExecutableName), StringComparison.OrdinalIgnoreCase);
 
     internal static HttpClient CreateClient(TimeSpan timeout)
     {
@@ -122,9 +119,19 @@ internal static class Program
                     bool restored = backup.Restore(paths => Confirm("Restore game files",
                         "Restore the retained originals over these changed or missing files?\n\n" + string.Join("\n", paths),
                         "RESTORE", fromGui, interactiveConsole));
-                    if (restored) await resources.UninstallAsync(cancellation.Token, tools);
-                    Log(restored ? "Original files restored and verified." : "Restore cancelled.");
-                    return restored ? 0 : 1;
+                    if (!restored)
+                    {
+                        Log("Restore cancelled.");
+                        return 1;
+                    }
+                    try { await resources.UninstallAsync(cancellation.Token, tools); }
+                    catch (Exception ex) when (ex is not OperationCanceledException && FastResources.HasReceipt(root))
+                    {
+                        throw new IOException("Game files restored. Resolve the FastResources error and retry Unpatch " +
+                            "(--modlaunch-restore).\n\n" + ex.Message, ex);
+                    }
+                    Log("Original files restored and verified.");
+                    return 0;
                 }
                 if (arguments.ManualBackup && !arguments.Patch)
                 {
@@ -153,7 +160,7 @@ internal static class Program
                     return 0;
                 }
                 LauncherUpdater? updater = null;
-                if (arguments.Updates == UpdatePolicy.Update && CanUpdateLauncher(root, executable))
+                if (arguments.Updates == UpdatePolicy.Update)
                 {
                     try { updater = new LauncherUpdater(root, executable, launcherVersion, Log); }
                     catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException)

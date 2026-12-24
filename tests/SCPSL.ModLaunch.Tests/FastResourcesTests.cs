@@ -159,6 +159,65 @@ public sealed class FastResourcesTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnpatchRemainsAvailableUntilFastResourcesFinishesRestoring(bool disabledBeforeFailure)
+    {
+        using var game = Installed();
+        var backup = new GameFileBackup(game.Root);
+        await backup.PatchAsync(true, new string('a', 64), path => PersistentGameTests.ApplyPatch(game, path));
+        game.Write(FastResources.Receipt, """{"Enabled":true}"""u8.ToArray());
+        string receipt = Path.Combine(game.Root, FastResources.Receipt);
+        int attempts = 0;
+        var resources = new FastResources(game.Root, _ => { }, (_, args, _, _, _, _, _) =>
+        {
+            Assert.Equal("restore", args.First());
+            if (++attempts == 1)
+            {
+                if (disabledBeforeFailure) game.Write(FastResources.Receipt, """{"Enabled":false}"""u8.ToArray());
+                throw new IOException("asset changed");
+            }
+            File.Delete(receipt);
+            return Task.FromResult("");
+        }, () => Host(game));
+
+        Assert.True(backup.Restore(_ => false));
+        await Assert.ThrowsAsync<IOException>(() => resources.UninstallAsync(default));
+        string hash = FileOps.Hash(receipt);
+        var pending = LauncherInspection.InspectInstallation(game.Root);
+        Assert.Equal("Audio restore pending", pending.PatchState);
+        Assert.False(pending.IsPatched);
+        Assert.True(pending.CanUnpatch);
+        Assert.Contains(pending.Details, line => line.Contains("Unpatch") && line.Contains("FastResources"));
+        Assert.Equal(hash, FileOps.Hash(receipt));
+        Assert.True(File.Exists(Path.Combine(game.Root, FastResources.Executable)));
+
+        Assert.True(backup.Restore(_ => throw new InvalidOperationException("Original files should need no confirmation.")));
+        await resources.UninstallAsync(default);
+        Assert.Equal(2, attempts);
+        Assert.False(File.Exists(receipt));
+        Assert.False(File.Exists(Path.Combine(game.Root, FastResources.Executable)));
+        foreach (var (path, bytes) in game.Originals) Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(game.Root, path)));
+        var restored = LauncherInspection.InspectInstallation(game.Root);
+        Assert.Equal("Original files", restored.PatchState);
+        Assert.False(restored.CanUnpatch);
+    }
+
+    [Fact]
+    public void ReceiptAloneCannotAuthorizeRestoringGameFiles()
+    {
+        using var game = PersistentGameTests.NewRecordGame();
+        game.Write(FastResources.Receipt, """{"Enabled":false}"""u8.ToArray());
+        Assert.False(LauncherInspection.InspectInstallation(game.Root).CanUnpatch);
+        new GameFileBackup(game.Root).Create();
+        game.Write("SCPSL.exe", [99]);
+        Assert.False(LauncherInspection.InspectInstallation(game.Root).CanUnpatch);
+        game.Write("SCPSL.exe", game.Originals["SCPSL.exe"]);
+        game.Write(".modlaunch/session.json", [99]);
+        Assert.False(LauncherInspection.InspectInstallation(game.Root).CanUnpatch);
+    }
+
+    [Theory]
     [InlineData("changed")]
     [InlineData("unowned")]
     [InlineData("undo-remains")]

@@ -103,7 +103,25 @@ public sealed class LauncherOverviewTests
         Assert.Equal(expected, LauncherInspection.Inspect(game.Root).MelonLoaderVersion);
     }
 
-    internal static byte[] LabelledAssembly(string key, string? label)
+    [Theory]
+    [InlineData("SL", false, MelonVersionCheck.Exact)]
+    [InlineData("SL", true, MelonVersionCheck.SemVer)]
+    [InlineData("Other", false, MelonVersionCheck.SemVer)]
+    public void SelectedLoaderUsesTheInstalledStandaloneCapabilityOnlyWhenApplicable(string label, bool hasRangeCheck,
+        MelonVersionCheck standalone)
+    {
+        using var game = new TestGame();
+        var fresh = LauncherInspection.InspectInstallation(game.Root);
+        Assert.Equal(MelonVersionCheck.SemVer, fresh.VersionCheckFor(LoaderMode.Standalone));
+        Assert.Equal(MelonVersionCheck.Exact, fresh.VersionCheckFor(LoaderMode.Upstream));
+        game.Write("MelonLoader/net6/MelonLoader.dll", LabelledAssembly("MelonLoader.Distribution", label, hasRangeCheck));
+        var installed = LauncherInspection.InspectInstallation(game.Root);
+        Assert.Equal(standalone, installed.VersionCheckFor(LoaderMode.Standalone));
+        Assert.Equal(MelonVersionCheck.Exact, installed.VersionCheckFor(LoaderMode.Upstream));
+        Assert.Null(installed.VersionCheckFor(null));
+    }
+
+    internal static byte[] LabelledAssembly(string key, string? label, bool? hasRangeCheck = null)
     {
         var metadata = new MetadataBuilder();
         metadata.AddModule(0, metadata.GetOrAddString("MelonLoader.dll"), metadata.GetOrAddGuid(Guid.NewGuid()), default, default);
@@ -127,6 +145,20 @@ public sealed class LauncherOverviewTests
             value.WriteUInt16(0);
         }
         metadata.AddCustomAttribute(assembly, constructor, metadata.GetOrAddBlob(value));
+        if (hasRangeCheck != null)
+        {
+            metadata.AddTypeDefinition(TypeAttributes.Public, metadata.GetOrAddString("MelonLoader"),
+                metadata.GetOrAddString("MelonGameVersionAttribute"), default, MetadataTokens.FieldDefinitionHandle(1),
+                MetadataTokens.MethodDefinitionHandle(1));
+            if (hasRangeCheck.Value)
+            {
+                var method = new BlobBuilder();
+                new BlobEncoder(method).MethodSignature(isInstanceMethod: true).Parameters(1,
+                    result => result.Type().Boolean(), parameters => parameters.AddParameter().Type().String());
+                metadata.AddMethodDefinition(MethodAttributes.Public, MethodImplAttributes.Runtime,
+                    metadata.GetOrAddString("IsCompatible"), metadata.GetOrAddBlob(method), -1, MetadataTokens.ParameterHandle(1));
+            }
+        }
         var image = new BlobBuilder();
         new ManagedPEBuilder(new PEHeaderBuilder(), new MetadataRootBuilder(metadata), new BlobBuilder()).Serialize(image);
         return image.ToArray();

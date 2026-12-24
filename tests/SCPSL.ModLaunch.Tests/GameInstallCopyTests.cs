@@ -66,6 +66,94 @@ public sealed class GameInstallCopyTests : IDisposable
         Assert.False(File.Exists(Path.Combine(destination, ".modpatch-interrupted.tmp")));
     }
 
+    [Theory]
+    [InlineData(".modlaunch/session.json")]
+    [InlineData(PersistentInstallation.PendingRuntimePath)]
+    [InlineData(PersistentInstallation.LegacyPendingRuntimePath)]
+    [InlineData(".modpatch/state.json")]
+    [InlineData(".modpatch.lock")]
+    [InlineData(FastResources.Receipt)]
+    public void PendingSourceMarkersBlockCopyEvenWithoutARecordedPatch(string path)
+    {
+        game.Write(path, """{"Enabled":false}"""u8.ToArray());
+        Assert.Throws<IOException>(() => GameInstallCopy.Copy(Source, destination, new Capture(), default));
+        Assert.Equal(Launcher, Assert.Single(Directory.GetFileSystemEntries(destination)));
+    }
+
+    [Theory]
+    [InlineData("Runtime fallback")]
+    [InlineData("Recovery required")]
+    [InlineData("Game files changed")]
+    public async Task CopyAndRefreshRejectUnsafeSourcesEvenWithoutFastResources(string state)
+    {
+        using var source = PersistentGameTests.NewRecordGame();
+        var backup = new GameFileBackup(source.Root);
+        if (state == "Runtime fallback") await InstallFallback(source, backup);
+        else if (state == "Game files changed")
+        {
+            backup.Create();
+            source.Write("SCPSL.exe", [3]);
+        }
+        else await Assert.ThrowsAsync<IOException>(() => backup.PatchAsync(true, new string('a', 64),
+            _ => throw new IOException("Interrupted patch.")));
+        Assert.Equal(state, backup.InspectPatch().PatchState);
+        Assert.False(File.Exists(Path.Combine(source.Root, FastResources.Receipt)));
+        string journal = Path.Combine(source.Root, ".modlaunch/backup-state.json");
+        string original = FileOps.Hash(journal);
+        string player = Path.Combine(source.Root, "SCPSL.exe");
+        var progress = new Capture(_ => Assert.Fail("The unsafe source should be rejected before copying."));
+        Assert.Throws<IOException>(() => GameInstallCopy.Copy(player, destination, progress, default));
+        Assert.Equal(Launcher, Assert.Single(Directory.GetFileSystemEntries(destination)));
+
+        GameInstallCopy.Copy(Source, destination, new Capture(), default);
+        await Assert.ThrowsAsync<IOException>(() => GameInstallCopy.RefreshAsync(player, destination, progress, default));
+        foreach (var (path, bytes) in game.Originals) Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(destination, path)));
+        Assert.Equal(original, FileOps.Hash(journal));
+    }
+
+    [Fact]
+    public async Task CleanRefreshRepairsFallbackDestinationAndRetainsTheLocalPlayerAndOriginals()
+    {
+        using var local = PersistentGameTests.NewRecordGame();
+        var backup = new GameFileBackup(local.Root);
+        await InstallFallback(local, backup);
+        string PathOf(string path) => Path.Combine(local.Root, path);
+        game.Write("GameAssembly.dll", local.Originals["GameAssembly.dll"]);
+        game.Write(GameFileContract.BootConfigPath, local.Originals[GameFileContract.BootConfigPath]);
+        game.Write("Mods/user.dll", "foreign"u8.ToArray());
+        Assert.False(File.Exists(PathOf("SL-AC.dll")));
+
+        await GameInstallCopy.RefreshAsync(Source, local.Root, new Capture(), default);
+        Assert.Equal("Unpatched", backup.InspectPatch().PatchState);
+        Assert.Equal(ModdingFeed.Player("local"), File.ReadAllBytes(PathOf("SCPSL.exe")));
+        Assert.Equal("user owned Mods/user.dll", File.ReadAllText(PathOf("Mods/user.dll")));
+        Assert.False(File.Exists(PathOf(FastResources.Receipt)));
+        foreach (var (path, bytes) in local.Originals)
+            if (path != "SCPSL.exe") Assert.Equal(bytes, File.ReadAllBytes(PathOf(path)));
+        Assert.Throws<IOException>(() => GameInstallCopy.Copy(PathOf("SCPSL.exe"), destination, new Capture(), default));
+        Assert.True(backup.Restore(_ => false));
+        foreach (var (path, bytes) in local.Originals) Assert.Equal(bytes, File.ReadAllBytes(PathOf(path)));
+        GameInstallCopy.Copy(PathOf("SCPSL.exe"), destination, new Capture(), default);
+        Assert.Equal(local.Originals["SCPSL.exe"], File.ReadAllBytes(Path.Combine(destination, "SCPSL.exe")));
+    }
+
+    private static async Task InstallFallback(TestGame copy, GameFileBackup backup)
+    {
+        const string boot = GameFileContract.BootConfigPath;
+        copy.Originals[boot] = "enable-directstorage=True"u8.ToArray();
+        copy.Write(boot, copy.Originals[boot]);
+        byte[] player = ModdingFeed.Player("local");
+        const string staged = ".modlaunch/temporary/SCPSL.exe";
+        copy.Write(staged, player);
+        copy.Write(RuntimeInstallation.CompatibilityLayer, [1]);
+        copy.Write(RuntimeInstallation.Bootstrap, [2]);
+        var fallback = await backup.PrepareLaunchAsync(null, Path.Combine(copy.Root, staged), PersistentTools.Hash(player),
+            LoaderMode.Standalone, (_, _) => throw new InvalidOperationException("No worker available."), _ => { }, default);
+        Assert.NotNull(fallback);
+        backup.CompleteInstallation(fallback);
+        backup.VerifyLaunch(_ => { }, fallback: fallback);
+    }
+
     [Fact]
     public void ExtractedLauncherAcceptsAFirstCopyWithoutReplacingItsOfflineComponents()
     {

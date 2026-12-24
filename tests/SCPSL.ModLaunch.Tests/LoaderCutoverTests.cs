@@ -67,6 +67,29 @@ public sealed class LoaderCutoverTests
     }
 
     [Fact]
+    public async Task OldStandaloneRuntimePinAllowsOnlyTheSameInputsToMigrate()
+    {
+        using var f = new Fixture();
+        await f.Seed();
+        f.Interrupt = true;
+        await Assert.ThrowsAsync<IOException>(() => f.Prepare(Standalone, UpdatePolicy.Offline));
+        f.Interrupt = false;
+        string journal = f.PathOf(PersistentInstallation.PendingRuntimePath);
+        var pending = RuntimeRelease.ReadPending(journal);
+        var tools = await f.Tools.ResolvePatchAsync(false, _ => false, default);
+        string player = FileOps.Hash(f.PathOf("SCPSL.exe"));
+        string old = PersistentTools.Hash(Encoding.UTF8.GetBytes(
+            $"modding-player\n{tools.Fingerprint}\n{player}\nmetadata=preserve\nbundle-version=preserve"));
+        Assert.NotEqual(old, pending.PatchFingerprint);
+        FileOps.WriteJson(journal, pending with { PatchFingerprint = new string('a', 64) });
+        await Assert.ThrowsAsync<IOException>(() => f.Prepare(Standalone, UpdatePolicy.Offline));
+        FileOps.WriteJson(journal, pending with { PatchFingerprint = old });
+        await f.Prepare(Standalone, UpdatePolicy.Offline);
+        Assert.False(File.Exists(journal));
+        f.AssertMode(Standalone);
+    }
+
+    [Fact]
     public async Task SwitchingBothWaysRecoversFromInterruptionAndRetainsOriginalsAndUserFiles()
     {
         using var f = new Fixture();
@@ -195,8 +218,11 @@ public sealed class LoaderCutoverTests
         Assert.All(f.Feed.Requests, url => Assert.Contains(ModdingSource.Loader.Repository, url));
     }
 
-    [Fact]
-    public async Task InterruptedLayerUpdateKeepsThePinnedBundleEvenWhenTheCacheAdvances()
+    [Theory]
+    [InlineData(UpdatePolicy.Offline)]
+    [InlineData(UpdatePolicy.Repair)]
+    [InlineData(UpdatePolicy.Update)]
+    public async Task InterruptedLayerRecoveryAdvancesBeyondThePinnedBundleOnlyOnExplicitUpdate(UpdatePolicy policy)
     {
         using var f = new Fixture();
         await f.Prepare(Upstream, UpdatePolicy.Update);
@@ -211,10 +237,18 @@ public sealed class LoaderCutoverTests
         f.Feed.PublishLayer();
         await f.Seed();
         f.Feed.Requests.Clear();
-        await f.Prepare(Upstream, UpdatePolicy.Offline);
+        await f.Prepare(Upstream, policy);
+        Assert.False(f.Exists(PersistentInstallation.PendingRuntimePath));
+        if (policy == UpdatePolicy.Update)
+        {
+            Assert.Contains(ModdingSource.Official.Api, f.Feed.Requests);
+            Assert.Contains(ModdingSource.Loader.Api, f.Feed.Requests);
+            Assert.DoesNotContain(ModdingSource.Snapshot.Api, f.Feed.Requests);
+            f.AssertMode(Upstream);
+            return;
+        }
         Assert.Equal(pinned, File.ReadAllBytes(f.PathOf(Layer)));
         Assert.Equal(digest, RuntimeInstallation.ReadOwnership(f.Game.Root).CompatibilityArchiveSha256);
-        Assert.False(f.Exists(PersistentInstallation.PendingRuntimePath));
         Assert.Empty(f.Feed.Requests);
         Assert.Equal(UpdateState.Available, (await f.Probe(Upstream)).State);
     }
@@ -495,6 +529,7 @@ public sealed class LoaderCutoverTests
             Assert.Equal(mode, owner.Mode);
             Assert.Equal(upstream ? PersistentTools.Hash(Feed.Loader) : null, owner.CompatibilityArchiveSha256);
             new GameFileBackup(Game.Root).VerifyLaunch(_ => { }, mode);
+            Assert.Equal(TestGame.BundleBytes("15.0.0"), File.ReadAllBytes(PathOf(Bundle)));
             if (upstream)
             {
                 Assert.Equal("proxy", File.ReadAllText(PathOf(Proxy)));
@@ -502,13 +537,11 @@ public sealed class LoaderCutoverTests
                 Assert.DoesNotContain(owner.InstalledPaths!, path => path.EndsWith("Il2CppAssemblyGenerator.exe"));
                 Assert.Equal(FileOps.Hash(PathOf(".modlaunch/tools/ModPatch/clean_launchers/6000.4.11f1/SCPSL.exe")), FileOps.Hash(PathOf("SCPSL.exe")));
                 Assert.Equal(39, BitConverter.ToInt32(File.ReadAllBytes(PathOf(Metadata)), 4));
-                Assert.Equal(TestGame.BundleBytes("15.0.0"), File.ReadAllBytes(PathOf(Bundle)));
             }
             else
             {
                 Assert.Equal(ModdingFeed.Player("player"), File.ReadAllBytes(PathOf("SCPSL.exe")));
                 Assert.Equal(Game.Originals[Metadata], File.ReadAllBytes(PathOf(Metadata)));
-                Assert.Equal(Game.Originals[Bundle], File.ReadAllBytes(PathOf(Bundle)));
             }
         }
 

@@ -125,13 +125,7 @@ public static class GameInstallCopy
             throw new IOException("The destination folder is no longer empty. No files were copied.");
         if (refresh && !File.Exists(FileOps.SafePath(destination, ModdingPackage.Player)))
             throw new IOException("Recover the missing game executable with Launch before copying files.");
-        // ModLaunch retains the portable journal after import. A completed restore verifies
-        // all four originals, so that older journal no longer describes the live files.
-        string patchState = new GameFileBackup(source).InspectPatch().PatchState;
-        if (File.Exists(FileOps.SafePath(source, FastResources.Receipt)) || File.Exists(FileOps.SafePath(source, ".modpatch.lock")) ||
-            patchState != "Original files" && File.Exists(FileOps.SafePath(source, ".modpatch/state.json")) ||
-            patchState is "Patched" or "Version edited" or "Reverted edit")
-            throw new IOException("Choose a clean game install without active patches or FastResources changes.");
+        EnsureCleanSource(source);
 
         var install = new Install(source, destination, [], []);
         Visit(game.Directory!, true);
@@ -159,6 +153,26 @@ public static class GameInstallCopy
                 }
                 else install.Files.Add(new(relative, ((FileInfo)entry).Length, entry.LastWriteTimeUtc));
             }
+        }
+    }
+
+    private static void EnsureCleanSource(string source)
+    {
+        var backup = new GameFileBackup(source);
+        backup.EnsureIdle();
+        string state = backup.InspectPatch().PatchState;
+        // Even an unpatched copy can retain a replacement player. Only verified
+        // originals supersede a portable ModPatch journal left over from import.
+        if (state is not ("No recorded patch" or "Original files") ||
+            state != "Original files" && Present(".modpatch/state.json") ||
+            Present(".modpatch.lock") || Present(FastResources.Receipt) ||
+            Present(PersistentInstallation.PendingRuntimePath) || Present(PersistentInstallation.LegacyPendingRuntimePath))
+            throw new IOException("Choose a clean game install without patches, pending recovery or FastResources changes.");
+
+        bool Present(string relative)
+        {
+            string path = FileOps.SafePath(source, relative);
+            return File.Exists(path) || Directory.Exists(path);
         }
     }
 

@@ -7,7 +7,7 @@ namespace SCPSL.ModLaunch;
 internal sealed class LauncherWindow : Form
 {
     private static readonly (string Header, int Width, Func<ModEntry, string?> GetText) SupportedVersionColumn =
-        ("Supported Game Version", 178, entry => entry.Metadata.SupportedGameVersion);
+        ("Supported Game Version", 178, _ => null); // Filled with the selected loader's rules in ApplyCompatibilityStyle.
     private static readonly (string Header, int Width, Func<ModEntry, string?> GetText)[] ModColumns =
     [
         ("Name", 155, entry => string.IsNullOrWhiteSpace(entry.Metadata.MelonName) ? entry.Name : entry.Metadata.MelonName),
@@ -36,7 +36,7 @@ internal sealed class LauncherWindow : Form
     private readonly Label modCount = new() { AutoSize = true, Text = "Checking mods…" };
     private readonly ListView mods = new()
     {
-        Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true, FullRowSelect = true, MultiSelect = false,
+        Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true, FullRowSelect = true, MultiSelect = false, ShowItemToolTips = true,
         HeaderStyle = ColumnHeaderStyle.Nonclickable, BorderStyle = BorderStyle.FixedSingle, AccessibleName = "Detected MelonLoader mods"
     };
     private readonly Button openMods = ActionButton("Open Mods folder", "Open Mods folder");
@@ -49,6 +49,7 @@ internal sealed class LauncherWindow : Form
     private readonly Button unpatch = ActionButton("Unpatch", "Unpatch");
     private string settingsError = "";
     private string? currentGameVersion;
+    private MelonVersionCheck? versionCheck;
     private bool canUnpatch;
     private bool legacySession;
     private bool updatingMods;
@@ -299,7 +300,23 @@ internal sealed class LauncherWindow : Form
     {
         if (item.Tag is not ModEntry entry) return;
         var supportedVersion = item.SubItems[SupportedVersionIndex];
-        bool? compatible = entry.Metadata.SupportsGameVersion(currentGameVersion);
+        var support = entry.Metadata.GameVersionSupport(currentGameVersion, versionCheck);
+        bool? compatible = support.Compatible;
+        supportedVersion.Text = support.Display ?? "—";
+        var lines = new List<string>();
+        if (support.Melon != null)
+        {
+            string loader = versionCheck switch
+            {
+                MelonVersionCheck.SemVer => "MelonLoader (SemVer)",
+                MelonVersionCheck.Exact => "MelonLoader (exact)",
+                _ => "MelonLoader"
+            };
+            lines.Add($"{loader} · {support.Melon} · {Status(support.MelonMatch)}");
+        }
+        if (support.Anomaly != null)
+            lines.Add($"Anomaly · {support.Anomaly} · {Status(support.AnomalyMatch)}");
+        item.ToolTipText = lines.Count == 0 ? "No supported game version declared." : string.Join(Environment.NewLine, lines);
         supportedVersion.ForeColor = compatible switch
         {
             true => palette.Compatible,
@@ -307,6 +324,13 @@ internal sealed class LauncherWindow : Form
             null => palette.Text
         };
         supportedVersion.Font = compatible == false ? emphasisFont : mods.Font;
+
+        string Status(bool? match) => match switch
+        {
+            true => $"matches {currentGameVersion}",
+            false => $"does not match {currentGameVersion}",
+            null => "not checked"
+        };
     }
 
     private void DrawModColumnHeader(object? sender, DrawListViewColumnHeaderEventArgs e)
@@ -390,9 +414,11 @@ internal sealed class LauncherWindow : Form
         canUnpatch = modListAvailable = false;
         SetBusy(true);
         probe?.Cancel();
+        LoaderMode? selected = null;
         try
         {
             var mode = ModLaunchSettings.Load(root).LoaderMode;
+            selected = mode;
             settingsError = "";
             _ = ProbeAsync(mode);
         }
@@ -408,6 +434,7 @@ internal sealed class LauncherWindow : Form
             canUnpatch = overview.CanUnpatch;
             legacySession = overview.HasLegacySession;
             currentGameVersion = overview.GameVersion;
+            versionCheck = overview.VersionCheckFor(selected);
             patchStateValue.Text = overview.PatchState;
             gameVersionValue.Text = currentGameVersion ?? "—";
             melonVersionValue.Text = overview.MelonLoaderVersion ?? "—";

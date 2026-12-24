@@ -32,10 +32,11 @@ public sealed class GameFileBackup(string root)
     {
         if (!File.Exists(StatePath)) return false;
         var state = ReadState();
-        if (!state.Complete || state.Patch?.PlayerSha256 == null || state.Patch.Mode != mode ||
+        if (!state.Complete || state.Patch?.PlayerSha256 == null || state.Patch.Mode != mode || state.Patch.LegacyStandalone ||
             state.PendingPatch != null || state.Write != null || state.Refresh != null ||
             PatchPaths.Any(relative => !File.Exists(Live(relative))) ||
             !FileOps.HashEquals(ObserveOne(Live(ModdingPackage.Player)), state.Patch.PlayerSha256) ||
+            !FileOps.HashEquals(ObserveOne(Live(GameFileContract.BundleVersionPath)), state.Modded[GameFileContract.BundleVersionPath]) ||
             File.Exists(Live(LegacyProxyPath)) || File.Exists(Live(RuntimeInstallation.BootstrapPluginPath))) return false;
         if (mode == LoaderMode.Standalone) return !File.Exists(Live(ProxyPath));
         return state.Modded.GetValueOrDefault(ProxyPath) is { } proxy && FileOps.HashEquals(ObserveOne(Live(ProxyPath)), proxy) &&
@@ -268,10 +269,11 @@ public sealed class GameFileBackup(string root)
             record = null;
         }
 
-        if (!forcePatch && state.Patch is { } current && current.Mode == mode && (tools == null || current.Tools == tools) && current.UnityHash == unity &&
+        if (!forcePatch && state.Patch is { LegacyStandalone: false } current && current.Mode == mode &&
+            (tools == null || current.Tools == tools) && current.UnityHash == unity &&
             FileOps.HashEquals(current.PlayerSha256, playerSha256) &&
-            (playerSha256 == null || mode == LoaderMode.Upstream && FileOps.HashEquals(live[ModdingPackage.Player], playerSha256) ||
-                MatchesPlayerAndPreservedFiles(live, state.Hashes, playerSha256)) &&
+            (playerSha256 == null || FileOps.HashEquals(live[ModdingPackage.Player], playerSha256) &&
+                (mode == LoaderMode.Upstream || FileOps.HashEquals(live[SessionTransaction.RuntimeMetadataPath], state.Hashes[SessionTransaction.RuntimeMetadataPath]))) &&
             live.All(file => state.Modded.TryGetValue(file.Key, out string? hash) && FileOps.HashEquals(file.Value, hash)) &&
             (!checkRecord || record is { HasConfiguredPatches: true } &&
                 record.ModPatchVersion == (modPatchVersion ?? current.ModPatchVersion) &&
@@ -285,6 +287,7 @@ public sealed class GameFileBackup(string root)
         var pending = tools == null ? null : new PatchIdentity(tools, unity, "", 0, Guid.NewGuid().ToString("N"))
         {
             Mode = mode,
+            CorrectBundleVersion = playerSha256 != null,
             ModPatchVersion = modPatchVersion, PatchInfoSha256 = patchInfoSha256, PlayerSha256 = playerSha256,
             Candidates = candidates.Count == 0 ? null : candidates
         };
@@ -370,11 +373,6 @@ public sealed class GameFileBackup(string root)
         inputs[exe] = playerHash;
         return new RuntimeFallback(inputs);
     }
-
-    private static bool MatchesPlayerAndPreservedFiles(Dictionary<string, string?> live, Dictionary<string, string?> originals, string playerHash) =>
-        FileOps.HashEquals(live[ModdingPackage.Player], playerHash) &&
-        FileOps.HashEquals(live[SessionTransaction.RuntimeMetadataPath], originals[SessionTransaction.RuntimeMetadataPath]) &&
-        FileOps.HashEquals(live[GameFileContract.BundleVersionPath], originals[GameFileContract.BundleVersionPath]);
 
     public void CompleteInstallation(RuntimeFallback? fallback = null)
     {
@@ -608,18 +606,23 @@ public sealed class GameFileBackup(string root)
         var result = ReadReceipt(receiptBytes);
         if (result.Files.Any(file => !FileOps.HashEquals(live[file.RelativePath], file.Sha256)))
             throw new InvalidDataException("The interrupted Patch receipt does not match the live game files. Use Restore before retrying.");
-        if (pending.Mode == LoaderMode.Upstream)
+        if (pending.PlayerSha256 != null)
         {
-            if (!FileOps.HashEquals(live[ModdingPackage.Player], pending.PlayerSha256) ||
-                result.BundleVersion == null || !result.BundleVersion.Matches(result.GameVersion, live[GameFileContract.BundleVersionPath]!) ||
-                (result.BundleVersion.Status == "applied") == FileOps.HashEquals(live[GameFileContract.BundleVersionPath], inputs[GameFileContract.BundleVersionPath]))
-                throw new InvalidDataException("The upstream player or corrected game version does not match the patch receipt.");
+            if (!FileOps.HashEquals(live[ModdingPackage.Player], pending.PlayerSha256))
+                throw new InvalidDataException("The selected player does not match the patch receipt.");
+            const string bundle = GameFileContract.BundleVersionPath;
+            bool changed = !FileOps.HashEquals(live[bundle], inputs[bundle]);
+            if (pending.LegacyStandalone
+                ? changed || result.BundleVersion != null
+                : result.BundleVersion == null || !result.BundleVersion.Matches(result.GameVersion, live[bundle]!) ||
+                  (result.BundleVersion.Status == "applied") != changed)
+                throw new InvalidDataException("The Unity bundle version does not match the patch receipt.");
             const string metadata = SessionTransaction.RuntimeMetadataPath;
-            GameFileContract.VerifyMetadata(root, PatchInputPath(pending, metadata), inputs[metadata]!, result.MetadataVersion);
+            if (pending.Mode == LoaderMode.Upstream)
+                GameFileContract.VerifyMetadata(root, PatchInputPath(pending, metadata), inputs[metadata]!, result.MetadataVersion);
+            else if (!FileOps.HashEquals(live[metadata], inputs[metadata]))
+                throw new InvalidDataException("Standalone ModPatch must preserve the original metadata.");
         }
-        else if (pending.PlayerSha256 != null && (result.BundleVersion != null ||
-            !MatchesPlayerAndPreservedFiles(live, inputs, pending.PlayerSha256)))
-            throw new InvalidDataException("The selected player or preserved game files do not match the patch inputs.");
         if (pending.ModPatchVersion != null)
         {
             var record = GameAssemblyPatchRecord.Read(Live(GameAssembly));
@@ -1038,9 +1041,14 @@ public sealed class GameFileBackup(string root)
         EnsureIdle();
         var state = LoadComplete();
         if (fallback != null && mode == LoaderMode.Standalone) VerifyFallback(state, fallback);
-        else if (fallback != null || state.Patch?.PlayerSha256 == null || state.Patch.Mode != mode || state.Write != null || state.PendingPatch != null || state.Refresh != null)
+        else if (fallback != null || state.Patch?.PlayerSha256 == null || state.Patch.Mode != mode || state.Patch.LegacyStandalone ||
+            state.Write != null || state.PendingPatch != null || state.Refresh != null)
             throw new IOException("Game preparation is incomplete.");
-        else RequireHash(Live(ModdingPackage.Player), state.Patch.PlayerSha256);
+        else
+        {
+            RequireHash(Live(ModdingPackage.Player), state.Patch.PlayerSha256);
+            RequireHash(Live(GameFileContract.BundleVersionPath), state.Modded[GameFileContract.BundleVersionPath]);
+        }
         if (File.Exists(Live(LegacyProxyPath)) || File.Exists(Live(RuntimeInstallation.BootstrapPluginPath)))
             throw new IOException("A legacy proxy or bootstrap plugin appeared during preparation. Restart ModLaunch to check it.");
         if (mode == LoaderMode.Upstream)
@@ -1079,6 +1087,11 @@ public sealed class GameFileBackup(string root)
     public sealed record PatchIdentity(string Tools, string UnityHash, string UnityVersion, int MetadataVersion, string Attempt)
     {
         public LoaderMode Mode { get; init; }
+        // Older standalone workers preserved globalgamemanagers. Finish their journals
+        // under the original rules, then require a fresh patch before reuse.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool CorrectBundleVersion { get; init; }
+        internal bool LegacyStandalone => Mode == LoaderMode.Standalone && PlayerSha256 != null && !CorrectBundleVersion;
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? GameVersion { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

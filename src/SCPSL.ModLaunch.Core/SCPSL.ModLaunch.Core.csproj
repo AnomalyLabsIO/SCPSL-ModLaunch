@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <Compile Include="../../vendor/ModPatch/ModPatchResourceReader.cs" Link="ModPatch/ModPatchResourceReader.cs" />
+    <Compile Include="../../vendor/MelonLoader/MelonGameVersionRange.cs" Link="MelonLoader/MelonGameVersionRange.cs" />
+    <EmbeddedResource Include="../../third-party-licenses/*-MelonLoader.*" Link="MelonLoader/%(Filename)%(Extension)" />
     <PackageReference Include="Samboy063.Tomlet" Version="5.0.1" />
     <InternalsVisibleTo Include="SCPSL.ModLaunch.Tests" />
     <InternalsVisibleTo Include="SCPSL.ModLaunch.Packaging" />

@@ -223,7 +223,11 @@ public sealed class GameFileBackupTests
         };
         File.WriteAllText(path, state.ToJsonString());
 
+        var pending = LauncherInspection.InspectInstallation(game.Root);
+        Assert.Equal("Recovery required", pending.PatchState);
+        Assert.True(pending.CanUnpatch);
         backup.RecoverInstallation();
+        Assert.False(LauncherInspection.InspectInstallation(game.Root).CanUnpatch);
         Assert.False(File.Exists(Path.Combine(game.Root, PersistentInstallation.PendingRuntimePath)));
         Assert.Null(JsonNode.Parse(File.ReadAllText(path))!["write"]);
     }

@@ -15,8 +15,13 @@ public sealed record PatchTools(string Directory, string DefinitionRevision, str
         PlayerSha256 = sha256,
         Fingerprint = PersistentTools.Hash(Encoding.UTF8.GetBytes(mode == LoaderMode.Upstream
             ? $"modpatch-player\n{Fingerprint}\n{sha256}\nmetadata=write\nbundle-version=correct"
-            : $"modding-player\n{Fingerprint}\n{sha256}\nmetadata=preserve\nbundle-version=preserve"))
+            : $"modding-player\n{Fingerprint}\n{sha256}\nmetadata=preserve\nbundle-version=correct"))
     };
+
+    // Only the previous policy for these exact tools, definition and player can resume.
+    internal bool MatchesPreviousStandalone(string playerHash, string pinned) =>
+        FileOps.HashEquals(pinned, PersistentTools.Hash(Encoding.UTF8.GetBytes(
+            $"modding-player\n{Fingerprint}\n{playerHash}\nmetadata=preserve\nbundle-version=preserve")));
 }
 
 /// <summary>Selects a verified patch engine and manages independent definition updates.</summary>
@@ -99,9 +104,8 @@ public sealed class PersistentTools
             bool missingEngine = !File.Exists(executable) || playerPath != null && !File.Exists(playerPath);
             bool invalidEngine = installed == target && File.Exists(executable) && (!ArtifactCache.Matches(executable, bundle.ExecutableSha256) ||
                 string.IsNullOrWhiteSpace(readProductVersion(executable)));
-            bool replaceEngine = invalidEngine || !bundle.SupportsPatchRecord ||
-                upstreamUnity != null && (player == null || !bundle.Capabilities.Contains(ModPatchBundle.BundleVersionCapability) ||
-                    File.Exists(playerPath) && !ArtifactCache.Matches(playerPath, player.Sha256)) ||
+            bool replaceEngine = invalidEngine || !bundle.SupportsLivePatch ||
+                upstreamUnity != null && (player == null || File.Exists(playerPath) && !ArtifactCache.Matches(playerPath, player.Sha256)) ||
                 (installed != target && Directory.Exists(target));
             bool repair = allowDownload && localPackage == null && (replaceEngine || missingEngine && origin.EngineDigest == null);
             var replacement = initial == null && (checkUpdates || repair)
@@ -243,8 +247,8 @@ public sealed class PersistentTools
 
     private (string Version, string Hash) VerifiedEngine(string directory, ModPatchBundle bundle)
     {
-        if (!bundle.SupportsPatchRecord)
-            throw new InvalidDataException("The ModPatch bundle must support the GameAssembly.dll patch record and preserve Unity type trees.");
+        if (!bundle.SupportsLivePatch)
+            throw new InvalidDataException("ModPatch must support the GameAssembly.dll patch record and bundle version correction without rewriting Unity type trees.");
         string executable = FileOps.SafePath(directory, ModPatchBundle.Executable);
         string hash = FileOps.Hash(executable);
         if (!FileOps.HashEquals(hash, bundle.ExecutableSha256))

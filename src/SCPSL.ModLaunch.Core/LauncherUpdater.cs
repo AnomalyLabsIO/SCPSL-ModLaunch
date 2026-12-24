@@ -22,6 +22,13 @@ public sealed class LauncherUpdater : IDisposable
     private string StatePath => FileOps.SafePath(updates, "pending.json");
     public string? AppliedExecutablePath { get; private set; }
 
+    public static bool SupportsLocation(string gameDirectory, string executablePath)
+    {
+        string path = Path.GetFullPath(executablePath);
+        return string.Equals(path, FileOps.SafePath(gameDirectory, AssetName), StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(path, FileOps.SafePath(gameDirectory, ".modlaunch/" + AssetName), StringComparison.OrdinalIgnoreCase);
+    }
+
     public LauncherUpdater(string gameDirectory, string executablePath, Version version, Action<string> log)
         : this(gameDirectory, executablePath, version, CreateClient(), log, ownsClient: true) { }
 
@@ -31,8 +38,7 @@ public sealed class LauncherUpdater : IDisposable
     {
         root = Path.GetFullPath(gameDirectory);
         processPath = Path.GetFullPath(executablePath);
-        if (!string.Equals(processPath, FileOps.SafePath(root, AssetName), StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(processPath, FileOps.SafePath(root, ".modlaunch/" + AssetName), StringComparison.OrdinalIgnoreCase))
+        if (!SupportsLocation(root, processPath))
             throw new InvalidDataException("Unexpected launcher update target.");
         FileOps.RejectLink(processPath);
         processHash = FileOps.Hash(processPath);

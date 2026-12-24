@@ -90,7 +90,7 @@ public sealed class ForkPatchEngineTests
     }
 
     [Fact]
-    public void LiveBundleDoesNotNeedBundleVersionCorrectionCapability()
+    public void RecordOnlyBundleCanBeInspectedButCannotPatchLive()
     {
         using var game = new TestGame();
         string root = CreateBundle(game.Root);
@@ -98,7 +98,12 @@ public sealed class ForkPatchEngineTests
         var bundle = FileOps.ReadJson<ModPatchBundle>(path);
         bundle.Capabilities = [ModPatchBundle.PatchRecordCapability];
         FileOps.WriteJson(path, bundle);
-        Assert.True(ModPatchBundle.Read(root).SupportsPatchRecord);
+        var installed = ModPatchBundle.Read(root);
+        Assert.True(installed.SupportsPatchRecord);
+        Assert.False(installed.SupportsLivePatch);
+        bundle.Capabilities.Add(ModPatchBundle.BundleVersionCapability);
+        FileOps.WriteJson(path, bundle);
+        Assert.True(ModPatchBundle.Read(root).SupportsLivePatch);
     }
 
     [Theory]
@@ -448,10 +453,11 @@ public sealed class ForkPatchEngineTests
     }
 
     [Theory]
-    [InlineData("valid")]
+    [InlineData("corrected")]
+    [InlineData("already-correct")]
     [InlineData("metadata-write")]
-    [InlineData("bundle-correct")]
-    [InlineData("correction")]
+    [InlineData("bundle-preserve")]
+    [InlineData("missing-correction")]
     [InlineData("metadata-change")]
     [InlineData("bundle-change")]
     [InlineData("player-change")]
@@ -459,12 +465,12 @@ public sealed class ForkPatchEngineTests
     [InlineData("player-omitted")]
     [InlineData("same-player-changed")]
     [InlineData("profile-mismatch")]
-    public void LivePatchRequiresBothPreserveModesAndExactOutputs(string scenario)
+    public void StandaloneCorrectsBundleVersionAndPreservesMetadataWithItsOwnPlayer(string scenario)
     {
-        using var fixture = new ReportFixture(alreadyCorrect: true);
-        fixture.Report["metadataMode"] = scenario == "metadata-write" ? "write" : "preserve";
-        fixture.Report["bundleVersionMode"] = scenario == "bundle-correct" ? "correct" : "preserve";
-        if (scenario != "correction") fixture.Report["bundleVersion"] = null;
+        using var fixture = new ReportFixture(alreadyCorrect: scenario == "already-correct");
+        if (scenario == "metadata-write") fixture.Report["metadataMode"] = "write";
+        if (scenario == "bundle-preserve") fixture.Report["bundleVersionMode"] = "preserve";
+        if (scenario == "missing-correction") fixture.Report["bundleVersion"] = null;
         if (scenario == "metadata-change") fixture.Game.Write(SessionTransaction.RuntimeMetadataPath, [41]);
         if (scenario == "bundle-change") fixture.Game.Write(GameFileContract.BundleVersionPath, [42]);
         if (scenario == "player-change") fixture.Game.Write("SCPSL.exe", [43]);
@@ -479,16 +485,17 @@ public sealed class ForkPatchEngineTests
         using var manifest = JsonDocument.Parse(Manifest.Replace("6000.0.43f1", "6000.0.99f1"));
         using var report = JsonDocument.Parse(fixture.Report.ToJsonString());
         ForkPatchEngine.Prepared Validate() => ForkPatchEngine.ValidateResult(report.RootElement, manifest.RootElement,
-            fixture.Game.Root, "6000.0.43f1", fixture.LauncherHash, fixture.Originals, preserveBundle: true);
-        if (scenario is not ("valid" or "same-player"))
+            fixture.Game.Root, "6000.0.43f1", fixture.LauncherHash, fixture.Originals, requireCleanPlayer: false);
+        if (scenario is not ("corrected" or "already-correct" or "same-player"))
         {
             Assert.Throws<InvalidDataException>(() => Validate());
             return;
         }
         var result = Validate();
-        Assert.Null(result.BundleVersion);
+        string status = scenario == "already-correct" ? "already-correct" : "applied";
+        Assert.Equal(status, result.BundleVersion.Status);
         Assert.True(result.MetadataNormalizedForParser);
-        Assert.DoesNotContain(result.Patches, patch => patch.Method == GameFileContract.BundleVersionPatchName);
+        Assert.Equal(status, Assert.Single(result.Patches.Where(patch => patch.Method == GameFileContract.BundleVersionPatchName)).Status);
         Assert.All(GameFileBackup.PatchPaths, path =>
             Assert.Equal(FileOps.Hash(Path.Combine(fixture.Game.Root, path)), result.VerifiedFiles[path]));
     }
@@ -599,6 +606,8 @@ public sealed class ForkPatchEngineTests
     [InlineData("bundle-relative-path")]
     [InlineData("bundle-outside-path")]
     [InlineData("bundle-invalid-before")]
+    [InlineData("bundle-component-overflow")]
+    [InlineData("bundle-overlong-field")]
     [InlineData("bundle-wrong-after")]
     [InlineData("bundle-wrong-status")]
     [InlineData("bundle-invalid-type-tree-outcome")]
@@ -630,6 +639,8 @@ public sealed class ForkPatchEngineTests
             case "bundle-relative-path": report["bundleVersion"]!["path"] = GameFileContract.BundleVersionPath; break;
             case "bundle-outside-path": report["bundleVersion"]!["path"] = Path.Combine(fixture.Game.Root, "outside"); break;
             case "bundle-invalid-before": report["bundleVersion"]!["before"] = "unknown"; break;
+            case "bundle-component-overflow": report["bundleVersion"]!["before"] = "14.256.0"; break;
+            case "bundle-overlong-field": report["bundleVersion"]!["before"] = "14.0000.0"; break;
             case "bundle-wrong-after": report["bundleVersion"]!["after"] = "14.1.0"; break;
             case "bundle-wrong-status": report["bundleVersion"]!["status"] = "already-correct"; break;
             case "bundle-invalid-type-tree-outcome": report["bundleVersion"]!["typeTreesAdded"] = "true"; break;
@@ -672,6 +683,7 @@ public sealed class ForkPatchEngineTests
     [InlineData("unreported")]
     [InlineData("other-byte")]
     [InlineData("wrong-mode")]
+    [InlineData("wrong-clean-player")]
     public void UpstreamVerifiesEachMetadataWriteAgainstOriginalAndReport(string scenario)
     {
         using var fixture = new ReportFixture();
@@ -692,7 +704,7 @@ public sealed class ForkPatchEngineTests
                 ["path"] = path, ["beforeSha256"] = fixture.Originals[metadata], ["afterSha256"] = FileOps.Hash(path)
             });
         using var report = JsonDocument.Parse(fixture.Report.ToJsonString());
-        using var manifest = JsonDocument.Parse(Manifest);
+        using var manifest = JsonDocument.Parse(scenario == "wrong-clean-player" ? Manifest.Replace("6000.0.43f1", "6000.0.99f1") : Manifest);
         ForkPatchEngine.Prepared Validate() => ForkPatchEngine.ValidateResult(report.RootElement, manifest.RootElement,
             fixture.Game.Root, "6000.0.43f1", fixture.LauncherHash, fixture.Originals, originalMetadata: original);
         if (scenario is "corrected" or "already-correct") Assert.Equal(31, Validate().MetadataVersion);

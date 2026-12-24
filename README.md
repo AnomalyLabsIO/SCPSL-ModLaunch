@@ -23,11 +23,13 @@ If the layer is missing and cannot be installed, reinstall the full SCPSL-ModLau
 
 **Update and launch** is the button beside Launch. On startup and refresh, ModLaunch checks release metadata in the background without downloading packages. A spinning wheel means the check is running. A download arrow means an update, installation or repair is available. A warning means a check failed. A checkmark means everything is current. Hover over the button for details. Launch works independently of this check.
 
-Click the button to check again, update the selected components and start the game. ModPatch and its patch definitions are checked separately. A launcher update is staged before the game starts and installed after it exits.
+Click the button to check again, update the selected components and start the game. If a previous installation was interrupted, ModLaunch first finishes and verifies the recorded versions, then checks for updates in the same launch. ModPatch and its patch definitions are checked separately. A launcher update is staged before the game starts and installed after it exits. This also works for older shortcuts that start the launcher under `.modlaunch`.
 
-**Copy game files...** updates or repairs an existing copy directly from a clean install, even if Launch or Unpatch fails. The picker starts in the last folder you copied from, or in the Steam installation if ModLaunch can find it. ModLaunch copies only new or changed files, keeps your local player and mods in place, and archives the old FastResources receipt after replacing the audio assets. Click **Launch** to play with mods again.
+**Copy game files...** updates or repairs an existing copy directly from a clean install, even if Launch or Unpatch fails. You can repair a copy in runtime fallback, but you cannot use it as a source while it still has a replacement player or pending recovery. The picker starts in the last folder you copied from, or in the Steam installation if ModLaunch can find it. ModLaunch copies only new or changed files, keeps your local player and mods in place, and archives the old FastResources receipt after replacing the audio assets. Click **Launch** to play with mods again.
 
-**Unpatch** restores the retained game files and undoes FastResources changes. It is available when ModLaunch detects a patched game. For an older standalone patch, Launch and Unpatch can recover `GameAssembly.dll` from a matching clean installation or from the original bytes recorded in `SCPSL_MODPATCH`. ModLaunch verifies the original SHA-256 before using the recovered DLL. If recovery fails, use **Copy game files...** with a clean installation.
+**Unpatch** restores the retained game files and undoes FastResources changes. If audio restoration fails after the game files are restored, the launcher shows **Audio restore pending**. Keep `SCPSL.FastResources.json`, resolve the reported conflict and click **Unpatch** again or rerun `--modlaunch-restore`.
+
+For an older standalone patch, Launch and Unpatch can recover `GameAssembly.dll` from a matching clean installation or from the original bytes recorded in `SCPSL_MODPATCH`. ModLaunch verifies the original SHA-256 before using the recovered DLL. If recovery fails, use **Copy game files...** with a clean installation.
 
 ModLaunch verifies and caches each component under `.modlaunch/tools`. If an update is unavailable, it can use the verified local copy. MelonLoader handles its own Cpp2IL and Unity downloads and can still need internet access to generate interop assemblies on first startup.
 
@@ -45,7 +47,9 @@ The GUI and command line read the same `.modlaunch/settings.json` in each game c
 - `Standalone` is the default. The [standalone loader](https://github.com/AnomalyLabsIO/MelonLoader/releases/tag/standalone-latest) and [SCPSL.Modding Minimal](https://github.com/AnomalyLabsIO/SCPSL.Modding/releases/tag/snapshot-latest) update independently. Minimal supplies the player and FastResources. The player loads `MelonLoader/net6/MelonLoader.Bootstrap.dll` directly.
 - `Upstream` uses [upstream MelonLoader v0.7.5](https://github.com/LavaGang/MelonLoader/releases/tag/v0.7.5) with `winhttp.dll` and ModPatch’s matching clean Unity player for troubleshooting. ModLaunch installs only the SCP:SL compatibility layer from the standalone bundle alongside upstream. Update and launch checks both LavaGang’s stable releases and the standalone bundle for that layer. ModLaunch restores FastResources changes first and remembers your preference for switching back.
 
-Both loaders read `GameCore.Version` before checking plugins and mods. On upstream the layer also installs offline HTTP handling when SL-AC is absent. Runtime patch fallback requires the standalone loader. The startup banner may still say `UNKNOWN` or show an older version. Check the later `GameCore.Version` line in `MelonLoader/Latest.log` for the value used by mod compatibility checks.
+For both loaders, ModPatch corrects Unity’s displayed game version in `SCPSL_Data/globalgamemanagers` when needed. An older standalone installation is patched again once to apply this change. Standalone keeps the original IL2CPP metadata file. Upstream requires ModPatch to normalize its version header.
+
+Both loaders read `GameCore.Version` before checking plugins and mods. On upstream the layer also installs offline HTTP handling when SL-AC is absent. Runtime patch fallback requires the standalone loader and leaves the original Unity version field untouched. If the startup banner says `UNKNOWN` or shows an older version, check the later `GameCore.Version` line in `MelonLoader/Latest.log` for the value used by mod compatibility checks.
 
 ModLaunch removes the other loader’s entry point before activation and keeps displaced files in `.modlaunch/runtime-history` or `.modlaunch/proxy-history`. Switching can trigger interop assembly regeneration.
 
@@ -54,6 +58,11 @@ ModLaunch removes the other loader’s entry point before activation and keeps d
 ## Adding mods
 
 Click **Open Mods folder** to open this game copy’s `Mods` directory, creating it if needed. After adding or removing mods, press **F5** to refresh the list. Use the checkboxes to enable or disable detected mods. Put plugins, libraries and user data in `Plugins`, `UserLibs` and `UserData` respectively.
+
+**Supported Game Version** compares the recorded game version with each mod’s declarations. Hover over a row for the individual checks. Green means the declared checks match, red means at least one disagrees, and neutral text means the result is unknown. These checks leave the mod’s enabled state alone.
+
+- Standalone expands `MelonGameVersion` ranges. For example, `^14.2.7` means `>=14.2.7 <15.0.0`. Upstream 0.7.5 and older Standalone builds with exact matching compare the original text. An empty MelonLoader declaration allows all versions.
+- The optional Anomaly `SupportedGameVersion` attribute has its own syntax. A trailing caret in `14.2.7^` accepts later patches in 14.2, starting at 14.2.7. Repeating either attribute provides alternatives within that check.
 
 ## Command line
 
